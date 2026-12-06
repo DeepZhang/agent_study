@@ -11,6 +11,7 @@ from full_agent.tool_system.adapters import (
 from full_agent.tool_system.builtin.calculator import CALCULATOR_SPEC, calculate
 from full_agent.tool_system.errors import ToolDefinitionError
 from full_agent.tool_system.executor import ToolExecutor
+from full_agent.tool_system.factory import create_readonly_executor, create_tool_registry
 from full_agent.tool_system.models import ToolCall, ToolSpec
 from full_agent.tool_system.policy import ToolPolicy
 
@@ -22,6 +23,8 @@ EMPTY_SCHEMA = {
     "required": [],
     "additionalProperties": False,
 }
+BUILTIN_NAMES = {"calculate", "read", "write", "fetch", "web_search", "shell"}
+READONLY_NAMES = {"calculate", "read", "fetch", "web_search"}
 
 
 class RecordingEvents:
@@ -134,6 +137,105 @@ class ToolSystemTest(unittest.TestCase):
             }
         )
         self.assertEqual(call.call_id, "call-1")
+
+
+class ToolFactoryTest(unittest.TestCase):
+    def test_registry_instances_are_independent(self):
+        first = create_tool_registry()
+        second = create_tool_registry()
+
+        self.assertIsNot(first, second)
+        self.assertEqual({spec.name for spec in first.list_specs()}, BUILTIN_NAMES)
+        self.assertEqual({spec.name for spec in second.list_specs()}, BUILTIN_NAMES)
+
+        first.register(ToolSpec("extra", "extra tool", EMPTY_SCHEMA), lambda: None)
+        self.assertIsNone(second.get("extra"))
+
+    def test_readonly_factory_filters_permissions_and_records_events(self):
+        registry = create_tool_registry()
+        events = RecordingEvents()
+        calls = []
+
+        def read_note():
+            calls.append("read")
+            return {"note": "hello"}
+
+        def write_note():
+            calls.append("write")
+
+        def delete_note():
+            calls.append("delete")
+
+        registry.register(ToolSpec("read_note", "read note", EMPTY_SCHEMA), read_note)
+        registry.register(
+            ToolSpec("write_note", "write note", EMPTY_SCHEMA, permission="write"),
+            write_note,
+        )
+        registry.register(
+            ToolSpec("delete_note", "delete note", EMPTY_SCHEMA, permission="destructive"),
+            delete_note,
+        )
+        executor = create_readonly_executor(registry, events=events)
+
+        self.assertEqual(
+            {spec.name for spec in executor.list_specs()}, READONLY_NAMES | {"read_note"}
+        )
+        result = executor.execute(ToolCall("read", "read_note", "{}"), CONTEXT)
+        self.assertTrue(result.success)
+        self.assertEqual(result.data, {"note": "hello"})
+        for name in ("write_note", "delete_note"):
+            with self.subTest(tool=name):
+                result = executor.execute(ToolCall(name, name, "{}"), CONTEXT)
+                self.assertEqual(result.error_code, "PERMISSION_DENIED")
+
+        self.assertEqual(calls, ["read"])
+        self.assertEqual(
+            [event.name for event in events.events],
+            ["tool.started", "tool.completed", "tool.started", "tool.failed",
+             "tool.started", "tool.failed"],
+        )
+
+    def test_readonly_authorization_is_a_creation_time_snapshot(self):
+        registry = create_tool_registry()
+        executor = create_readonly_executor(registry)
+        calls = []
+
+        def late_tool():
+            calls.append("late")
+            return "available"
+
+        registry.register(ToolSpec("late_tool", "late tool", EMPTY_SCHEMA), late_tool)
+        call = ToolCall("late", "late_tool", "{}")
+
+        self.assertEqual({spec.name for spec in executor.list_specs()}, READONLY_NAMES)
+        self.assertEqual(executor.execute(call, CONTEXT).error_code, "PERMISSION_DENIED")
+        self.assertEqual(calls, [])
+
+        updated_executor = create_readonly_executor(registry)
+        result = updated_executor.execute(call, CONTEXT)
+        self.assertTrue(result.success)
+        self.assertEqual(result.data, "available")
+        self.assertEqual(calls, ["late"])
+        self.assertEqual(executor.execute(call, CONTEXT).error_code, "PERMISSION_DENIED")
+        self.assertEqual(calls, ["late"])
+
+    def test_shared_registry_supports_independent_policies(self):
+        registry = create_tool_registry()
+        registry.register(ToolSpec("read_note", "read note", EMPTY_SCHEMA), lambda: "note")
+        readonly = create_readonly_executor(registry)
+        restricted = ToolExecutor(
+            registry=registry,
+            policy=ToolPolicy(allowed_tools=frozenset({"calculate"})),
+        )
+        default_denied = ToolExecutor(registry=registry)
+        call = ToolCall("read", "read_note", "{}")
+
+        self.assertTrue(readonly.execute(call, CONTEXT).success)
+        self.assertEqual(restricted.execute(call, CONTEXT).error_code, "PERMISSION_DENIED")
+        self.assertEqual([spec.name for spec in restricted.list_specs()], ["calculate"])
+        self.assertEqual(default_denied.list_specs(), [])
+        self.assertEqual(default_denied.execute(call, CONTEXT).error_code, "PERMISSION_DENIED")
+        self.assertTrue(readonly.execute(call, CONTEXT).success)
 
 
 if __name__ == "__main__":

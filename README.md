@@ -111,19 +111,25 @@ python3 -m full_agent --check-config
 python3 -m full_agent.tool_system
 ```
 
-演示使用模拟工具调用，覆盖正常计算、参数类型错误、除零和未知工具，不读取模型配置，也不访问模型服务。
+演示在临时目录中使用模拟工具调用，覆盖计算、参数错误、文件读取、拒绝未授权写入/Shell 和搜索缺少配置；不读取模型配置，也不访问模型或外部网络。
 
 ## 工具系统与测试
 
 `full_agent/tool_system` 已实现工具定义与注册、JSON Schema 参数校验、工具名及权限类别控制、统一执行结果、错误处理、输入输出大小限制、执行事件和 Responses 格式转换。
 
-运行当前 8 项单元测试：
+内置工具有 `calculate`、`read`、`write`、`fetch`、`web_search` 和 `shell`。文件工具绑定工作目录；抓取与搜索复用受控 HTTP 客户端；Shell 支持命令、超时及有界输出。只读执行器不允许 `write` 和 `shell`，启用 Shell 需要显式授权 `destructive`，其工作目录不提供主机隔离。
+
+通过 `factory.create_tool_registry()` 集中注册工具，再用 `factory.create_readonly_executor(registry)` 创建只读执行器，无需在入口重复列出工具名。只读授权名单在创建时固定；其他类别可以通过 `create_executor(registry, allowed_permissions=...)` 显式授权。
+
+`web_search` 当前使用 Tavily，需在根目录配置的 `tools.web_search` 中设置 `provider: "tavily"` 和独立的 `api_key`。`tools.workspace` 可配置文件工具工作目录，相对路径以 `config.json` 所在目录为基准。入口使用 `load_tool_config()` 加载并注入工厂；未配置搜索密钥时返回 `TOOL_NOT_CONFIGURED`，不会复用模型密钥。完整配置示例见工具系统设计说明。
+
+运行当前 40 项单元测试：
 
 ```bash
-python3 -m unittest full_agent.tests.test_tool_system -v
+python3 -m unittest discover -s full_agent/tests -v
 ```
 
-测试可离线运行。当前执行器同步执行，不自动重试、不并发，也不提供强制中断普通 Python 函数的能力。
+测试可离线运行，仅使用临时目录、本地测试 HTTP 服务和模拟搜索响应。当前执行器同步执行，不自动重试、不并发，也不提供强制中断普通 Python 函数的能力；Shell 工具在自己的子进程中实现超时与进程组清理。
 
 ## 后续学习方向
 

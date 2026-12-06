@@ -38,7 +38,14 @@ python3 -m full_agent.tool_system
 | `core` | 真正跨系统共用的 ID、来源引用和事件 | ExecutionContext / SourceRef |
 
 各系统的 `models.py` 放数据模型，`service.py` 放对外协议。
-工具系统已经拆出 registry、validation、policy、executor、adapter 与 builtin 工具。
+工具系统已经拆出 factory、registry、validation、policy、executor、adapter 与 builtin 工具。
+内置 `calculate`、`read`、`write`、`fetch`、`web_search` 和 `shell` 六个工具。
+`create_tool_registry(workspace, search_api_key=...)` 集中注册内置工具，`create_readonly_executor(registry)` 为创建时
+已注册的全部只读工具生成授权名单；需要更窄的权限时，仍可显式配置 Policy。
+`create_executor(registry, allowed_permissions=...)` 支持按类别授权写入等操作；Shell 归入
+`destructive`，需要显式授权。工作目录检查不等于主机沙箱。
+根目录配置可选增加 `tools.workspace` 和 `tools.web_search.api_key`（当前接 Tavily），
+由入口调用 `load_tool_config()` 后注入；工具内部不加载模型配置。
 其余系统随着实现增加再拆出 retrieval、compression 等文件，不预建空文件。
 包根不批量重导出内部类型，使用明确的模块导入路径。
 
