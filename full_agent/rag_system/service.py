@@ -1,0 +1,16 @@
+from pathlib import Path
+from typing import Protocol
+
+from .models import Evidence, EvidenceAssessment, IngestReport
+
+
+class RagService(Protocol):
+    def ingest(self, path: Path) -> IngestReport: ...
+
+    def search(self, query: str, limit: int = 5) -> list[Evidence]: ...
+
+    def get_chunk(self, chunk_id: str) -> Evidence: ...
+
+    def assess(self, question: str, evidence: list[Evidence]) -> EvidenceAssessment: ...
+
+    def remove_document(self, document_id: str) -> None: ...
