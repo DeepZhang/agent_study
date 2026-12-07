@@ -1,6 +1,6 @@
 # 模块化 Agent 学习工程
 
-当前阶段已建立工程骨架，并完成工具调用系统；其余四个能力系统、模型访问、
+当前阶段已建立工程骨架，并完成工具调用和记忆系统；上下文、规划、RAG、模型访问、
 日志及检查点尚无具体实现，不能执行完整用户任务。
 接口使用 Python `Protocol` 描述；后续新增实现类，不实例化协议，也不返回虚构结果。
 
@@ -13,22 +13,26 @@ python3 -m full_agent
 python3 -m full_agent --check-config
 ```
 
-第一条显示待实现模块；第二条只校验根目录 `config.json` 的 `model`、
+第一条显示当前模块状态；第二条只校验根目录 `config.json` 的 `model`、
 `base_url`、`key`，不打印值、不联网。现有配置、miniloop 和 toolloop 保持原样。
-后续接入 Embedding 时再增加独立配置，不假设生成模型服务同时支持 Embedding。
+记忆 Embedding 使用本地 CPU 模型，不假设生成模型服务同时支持 Embedding。
 
 工具系统可离线演示：
 
 ```bash
 python3 -m full_agent.tool_system
+python3 -m full_agent.memory_system
 ```
+
+第二条演示 SQLite 记忆生命周期，不下载模型。真实本地语义演示、依赖安装和可选 memory 配置见
+[Memory System 整体设计说明](memory_system/README.md)。
 
 ## 包的职责
 
 | 包 | 负责 | 主要数据与接口 |
 | --- | --- | --- |
 | `tool_system` | 已实现：注册、参数校验、受控执行、错误反馈 | ToolSpec / ToolCall / ToolResult / ToolService |
-| `memory_system` | 会话、工作记忆、长期事实的保存召回与更新 | MemoryRecord / WorkingMemory / MemoryService |
+| `memory_system` | 已实现：会话/工作记忆、版本化事实、语义召回与索引同步 | MemoryRecord / WorkingMemory / MemoryService |
 | `planning_system` | 结构化计划、依赖、评估和重规划 | Plan / PlanStep / Assessment / PlanningService |
 | `rag_system` | 文档导入、索引、检索和证据评估 | Evidence / IngestReport / RagService |
 | `context_system` | GSSC、预算、压缩、请求组装与检查 | ContextItem / ContextBudget / ContextSnapshot / ContextService |
@@ -46,7 +50,11 @@ python3 -m full_agent.tool_system
 `destructive`，需要显式授权。工作目录检查不等于主机沙箱。
 根目录配置可选增加 `tools.workspace` 和 `tools.web_search.api_key`（当前接 Tavily），
 由入口调用 `load_tool_config()` 后注入；工具内部不加载模型配置。
-其余系统随着实现增加再拆出 retrieval、compression 等文件，不预建空文件。
+记忆系统由 factory、manager、sqlite_store、embedding、vector_store、indexer 和 retrieval 组成。
+SQLite 保存原文、归属、版本和持久化索引任务；固定版本的本地 BGE 模型编码原文，Qdrant 本地模式保存向量。
+create_memory_service() 统一组装对象；调用方显式记录交互、保存确认事实并处理索引任务。
+向量命中必须回 SQLite 校验当前版本和有效状态，再由后续上下文系统筛选。
+其余系统随着实现增加再拆出 compression 等文件，不预建空文件。
 包根不批量重导出内部类型，使用明确的模块导入路径。
 
 ## 依赖和数据流
@@ -95,7 +103,8 @@ created -> planning -> running -> verifying -> completed
 ## 存储计划
 
 - SQLite：会话、用户记忆、任务、计划、步骤、检查点和文档元数据。
-- 本地向量索引：文档检索，后续也可支持记忆召回；两类业务数据分开管理。
+- Qdrant 本地磁盘索引：已用于长期记忆召回，当前按单进程、单索引执行者使用。
+- 后续文档检索使用独立集合和业务元数据，不与长期记忆混存。
 - 文件：长工具结果、模型请求快照、JSONL 事件与生成产物。
 - 真实 API key 不进入快照和日志。data 运行产物忽略提交。
 - 副作用操作恢复需要执行记录与幂等策略，不能只靠重放历史保证不重复执行。
@@ -104,15 +113,20 @@ created -> planning -> running -> verifying -> completed
 
 | 阶段 | 内容 | 验收方式 |
 | --- | --- | --- |
-| 1 | 工具系统 | 注册、参数错误、正常执行和失败结果可单独验证 |
-| 2 | 模型层、基础上下文与最小 Runtime | 两次连续工具调用，可看到完整请求与结果 |
-| 3 | 状态存储与记忆系统 | 重启后召回明确偏好，工作记忆按任务隔离 |
+| 已完成 | 工具系统 | 注册、参数错误、正常执行和失败结果可单独验证 |
+| 已完成 | 独立记忆系统 | 版本、归属、重启、遗忘和真实本地语义召回可单独验证 |
+| 下一步 | 模型层、基础上下文与最小 Runtime | 连续工具调用，并按约定触发记忆保存与召回 |
+| 后续 | Runtime 状态存储 | 执行状态与记忆分离，实现恢复与副作用处理 |
 | 4 | RAG 系统 | 导入本地资料、检索证据、返回可追溯来源 |
 | 5 | 规划系统与任务验证 | 多步骤推进，失败后有限重规划 |
 | 6 | 上下文压缩、恢复与评估 | 小预算任务、检查点恢复、固定任务回归 |
 
 日志和检查点能力随 Runtime 逐步补充，不等所有模块完成后再添加。
 所有阶段继续使用单 Agent；Skill、模型训练和自动进化后续按需要接入。
+
+常规测试：`python3 -m unittest discover -s full_agent/tests -v`。
+准备本地模型后，使用 `RUN_LOCAL_EMBEDDING_TESTS=1 .venv/bin/python -m unittest discover -s full_agent/tests -v`
+运行全部 57 项测试，包含 2 项真实模型集成测试。
 
 贯穿场景：根据本地 Agent 资料、已有学习进度和每天一小时的限制，
 生成三天学习计划、引用来源，并记住用户明确的学习进度。

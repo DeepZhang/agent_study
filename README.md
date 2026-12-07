@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | `miniloop/` | 使用 OpenAI SDK 的 Responses API 完成最小模型调用 | 可运行；每次输入独立请求，不维护对话历史。 |
 | `toolloop/` | 手写“模型请求工具 → 本地执行 → 回传结果 → 继续或结束”的循环 | 可运行；包含计算器工具、逐轮输入输出和最多 10 轮的执行限制。 |
-| `full_agent/` | 按独立 system 划分完整 Agent 的能力边界 | 已建立数据契约与接口骨架，已实现 `tool_system`；完整 Agent 执行循环尚未实现。 |
+| `full_agent/` | 按独立 system 划分完整 Agent 的能力边界 | 已实现 `tool_system`、`memory_system`；完整 Agent 执行循环尚未实现。 |
 
 ```text
 agent_study/
@@ -20,7 +20,7 @@ agent_study/
 ├── toolloop/main.py         # 手写工具循环
 └── full_agent/
     ├── tool_system/         # 已实现：工具注册、校验、权限和执行
-    ├── memory_system/       # 接口骨架：记忆保存与召回
+    ├── memory_system/       # 已实现：持久化、版本、遗忘与本地语义召回
     ├── planning_system/     # 接口骨架：任务计划与评估
     ├── rag_system/          # 接口骨架：文档索引与检索
     ├── context_system/      # 接口骨架：上下文组装与预算
@@ -28,7 +28,7 @@ agent_study/
     ├── runtime/             # Agent 主循环与检查点接口
     ├── observability/       # 事件接口
     ├── core/                # 公共数据类型
-    └── tests/               # 工具系统测试
+    └── tests/               # 工具与记忆系统测试
 ```
 
 ## 环境与依赖
@@ -58,6 +58,7 @@ python3 -m pip install openai -r full_agent/requirements.txt
 把 `xxx` 分别替换为实际模型名称、API 基础地址和 API key。配置的服务需要支持示例使用的 Responses API；运行 `toolloop` 时还需要支持函数工具调用。
 
 三个目录共用这一份根目录配置。`config.json` 已加入 `.gitignore` 并停止版本跟踪，本地修改不会进入正常的 Git 提交。离线查看工程结构和演示工具系统不需要这份配置。
+记忆系统默认也不需要模型 API 配置；可选 `memory` 配置及本地 Embedding 准备方式见记忆系统设计说明。
 
 ## 运行示例
 
@@ -113,6 +114,22 @@ python3 -m full_agent.tool_system
 
 演示在临时目录中使用模拟工具调用，覆盖计算、参数错误、文件读取、拒绝未授权写入/Shell 和搜索缺少配置；不读取模型配置，也不访问模型或外部网络。
 
+离线演示记忆保存、版本修正、重开和逻辑遗忘：
+
+```bash
+python3 -m full_agent.memory_system
+```
+
+默认仅使用临时 SQLite，不需要 Embedding 依赖。真实语义召回使用本地 CPU 的 BGE 模型和 Qdrant 本地磁盘模式，
+不调用付费 Embedding API。安装可选依赖并显式下载模型后运行：
+
+```bash
+.venv/bin/python -m full_agent.memory_system --prepare-model
+.venv/bin/python -m full_agent.memory_system --semantic
+```
+
+依赖安装和完整运行说明见 [Memory System 整体设计说明](full_agent/memory_system/README.md)。
+
 ## 工具系统与测试
 
 `full_agent/tool_system` 已实现工具定义与注册、JSON Schema 参数校验、工具名及权限类别控制、统一执行结果、错误处理、输入输出大小限制、执行事件和 Responses 格式转换。
@@ -123,7 +140,7 @@ python3 -m full_agent.tool_system
 
 `web_search` 当前使用 Tavily，需在根目录配置的 `tools.web_search` 中设置 `provider: "tavily"` 和独立的 `api_key`。`tools.workspace` 可配置文件工具工作目录，相对路径以 `config.json` 所在目录为基准。入口使用 `load_tool_config()` 加载并注入工厂；未配置搜索密钥时返回 `TOOL_NOT_CONFIGURED`，不会复用模型密钥。完整配置示例见工具系统设计说明。
 
-运行当前 40 项单元测试：
+运行常规回归测试：
 
 ```bash
 python3 -m unittest discover -s full_agent/tests -v
@@ -131,11 +148,19 @@ python3 -m unittest discover -s full_agent/tests -v
 
 测试可离线运行，仅使用临时目录、本地测试 HTTP 服务和模拟搜索响应。当前执行器同步执行，不自动重试、不并发，也不提供强制中断普通 Python 函数的能力；Shell 工具在自己的子进程中实现超时与进程组清理。
 
+记忆系统新增会话及任务隔离、消息幂等、版本更新、事务回滚、重启、逻辑遗忘和索引恢复测试。
+缺少 Qdrant 时跳过对应可选测试。准备真实本地模型后，启用全部 57 项测试（含 2 项真实模型集成测试）：
+
+```bash
+RUN_LOCAL_EMBEDDING_TESTS=1 .venv/bin/python -m unittest discover -s full_agent/tests -v
+```
+
 ## 后续学习方向
 
-在现有工具系统的基础上，逐步接入模型层、基础上下文和最小 Runtime，再补充记忆持久化、RAG、规划、上下文压缩和任务恢复。各能力保持独立包，由 Runtime 组织协作。
+在现有工具及记忆系统的基础上，逐步接入模型层、基础上下文和最小 Runtime，再补充 RAG、规划、上下文压缩和任务恢复。记忆接口已经实现，何时调用仍由未来 Runtime 组织；不自动在每轮结束后保存所有长期信息。
 
 详细设计与阅读入口：
 
 - [模块化 Agent 整体规划](full_agent/README.md)：系统职责、数据流和后续实现顺序。
 - [Tool System 整体设计说明](full_agent/tool_system/README.md)：架构技术要点、核心类、对外接口和交互流程。
+- [Memory System 整体设计说明](full_agent/memory_system/README.md)：存储与版本原理、语义召回、触发时机、类之间的交互及阅读入口。
