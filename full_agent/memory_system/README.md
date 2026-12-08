@@ -183,7 +183,7 @@ Qdrant 每个 point 以 `version_id` 为 ID，payload 保存 user_id、memory_id
 | 用户明确确认、修正或要求遗忘 | remember / forget，不是每轮全部写长期记忆 |
 | 长期记忆写入之后、空闲期或显式维护时 | 按批次 process_index_jobs |
 
-以上是接口接入约定；完整 Runtime 还未实现，当前不会自动触发这些流程。
+基础 Runtime 已接入 session/run、原始交互和工作进度保存；长期记忆召回、确认写入及索引维护仍需调用方显式触发。
 
 ### 3. 运行和阅读顺序
 
@@ -243,7 +243,7 @@ python3 -m unittest discover -s full_agent/tests -v
 RUN_LOCAL_EMBEDDING_TESTS=1 .venv/bin/python -m unittest discover -s full_agent/tests -v
 ```
 
-当前共 57 项测试，其中包含 2 项真实模型集成测试，覆盖用户隔离、原始交互、消息幂等、
+全工程当前共 91 项测试；记忆相关 17 项中包含 2 项真实模型集成测试，覆盖用户隔离、原始交互、消息幂等、
 版本冲突、事务回滚、重启持久化、遗忘、索引重试、模型集合切换和超长输入拒绝。
 普通 Qdrant 测试使用明确标注的测试编码器，只验证索引及过滤规则；真实集成测试另行验证 BGE 的语义检索。
-真实测试全部通过也不代表 Runtime、上下文、规划或 RAG 已完成，它们仍需逐个实现。
+规划与基础 Harness 已另行实现，阅读入口见 ../planning_system/README.md；完整上下文、RAG 和跨进程恢复仍待补齐。

@@ -1,1 +1,1 @@
-"""模型访问层：后续在这里适配 Responses API。"""
+"""模型访问层：ModelClient 协议与可选 Responses API 适配。"""
