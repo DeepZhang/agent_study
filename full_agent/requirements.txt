@@ -1,1 +1,5 @@
 jsonschema>=4.18,<5
+jieba==0.42.1
+pypdf>=5,<7
+qdrant-client>=1.14,<2
+sentence-transformers>=3,<6

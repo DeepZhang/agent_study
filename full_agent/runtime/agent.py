@@ -32,7 +32,7 @@ class CheckpointStore(Protocol):
 
 @dataclass
 class AgentServices:
-    """入口组装依赖；验证和执行分离，尚不依赖未实现的 Context/RAG 系统。"""
+    """入口组装依赖；RAG 可通过只读工具注入执行器，Context 尚待实现。"""
 
     planning: PlanningService
     execution: StepExecutionService

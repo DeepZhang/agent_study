@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | `miniloop/` | 使用 OpenAI SDK 的 Responses API 完成最小模型调用 | 可运行；每次输入独立请求，不维护对话历史。 |
 | `toolloop/` | 手写“模型请求工具 → 本地执行 → 回传结果 → 继续或结束”的循环 | 可运行；包含计算器工具、逐轮输入输出和最多 10 轮的执行限制。 |
-| `full_agent/` | 按独立 system 划分完整 Agent 的能力边界 | 已实现工具、记忆、规划与 Plan/Build/Verify/Fix 基础循环；上下文、RAG 和跨进程恢复待实现。 |
+| `full_agent/` | 按独立 system 划分完整 Agent 的能力边界 | 已实现工具、记忆、规划、RAG 与 Plan/Build/Verify/Fix 基础循环；上下文和跨进程恢复待实现。 |
 
 ```text
 agent_study/
@@ -22,7 +22,7 @@ agent_study/
     ├── tool_system/         # 已实现：工具注册、校验、权限和执行
     ├── memory_system/       # 已实现：持久化、版本、遗忘与本地语义召回
     ├── planning_system/     # 已实现：计划、依赖、重规划与独立验收
-    ├── rag_system/          # 接口骨架：文档索引与检索
+    ├── rag_system/          # 已实现：结构化切分、混合检索、版本和来源校验
     ├── context_system/      # 接口骨架：上下文组装与预算
     ├── llm/                 # 可选 Responses API 适配
     ├── runtime/             # 四阶段循环、共享预算、进程内快照
@@ -141,6 +141,17 @@ python3 -m full_agent.memory_system
 需要接真实模型时显式运行 `.venv/bin/python -m full_agent.planning_system --live`；此时才读取根配置并发送 Responses API 请求。
 设计、阅读入口及验收规则扩展方式见 [Planning System 与 Harness 整体设计说明](full_agent/planning_system/README.md)。
 
+### 5. RAG 文档检索
+
+```bash
+.venv/bin/python -m full_agent.rag_system
+.venv/bin/python -m full_agent.rag_system --semantic
+```
+
+默认使用临时文档和真实 SQLite FTS；--semantic 使用已缓存的本地 BGE 与 Qdrant，不请求生成模型。
+支持 Markdown、TXT 和文字 PDF，提供结构化切分、版本发布、中文关键词/向量混合检索、来源位置和两个只读工具。
+[RAG System 整体设计说明](full_agent/rag_system/README.md) 说明切分预算、索引重试、核心类和阅读顺序。
+
 ## 工具系统与测试
 
 `full_agent/tool_system` 已实现工具定义与注册、JSON Schema 参数校验、工具名及权限类别控制、统一执行结果、错误处理、输入输出大小限制、执行事件和 Responses 格式转换。
@@ -160,7 +171,7 @@ python3 -m unittest discover -s full_agent/tests -v
 测试可离线运行，仅使用临时目录、本地测试 HTTP 服务和模拟搜索响应。当前执行器同步执行，不自动重试、不并发，也不提供强制中断普通 Python 函数的能力；Shell 工具在自己的子进程中实现超时与进程组清理。
 
 记忆系统新增会话及任务隔离、消息幂等、版本更新、事务回滚、重启、逻辑遗忘和索引恢复测试。
-缺少 Qdrant 时跳过对应可选测试。准备真实本地模型后，启用全部 91 项测试（含 2 项真实模型集成测试）：
+缺少 Qdrant 时跳过对应可选测试。准备真实本地模型后，启用全部 122 项测试（含 4 项真实模型集成测试）：
 
 ```bash
 RUN_LOCAL_EMBEDDING_TESTS=1 .venv/bin/python -m unittest discover -s full_agent/tests -v
@@ -170,7 +181,7 @@ RUN_LOCAL_EMBEDDING_TESTS=1 .venv/bin/python -m unittest discover -s full_agent/
 
 ## 后续学习方向
 
-基础 Runtime 已支持按步骤执行、独立验收、修复和有限重规划，并可记录交互及工作进度。接下来接入上下文预算、长期记忆召回、RAG、持久化检查点和任务恢复；不自动把每轮对话写成长期事实。
+基础 Runtime 已支持按步骤执行、独立验收、修复和有限重规划，并可记录交互及工作进度。接下来接入上下文预算、长期记忆召回、持久化检查点和任务恢复；不自动把每轮对话写成长期事实。
 
 详细设计与阅读入口：
 
@@ -179,3 +190,5 @@ RUN_LOCAL_EMBEDDING_TESTS=1 .venv/bin/python -m unittest discover -s full_agent/
 - [Memory System 整体设计说明](full_agent/memory_system/README.md)：存储与版本原理、语义召回、触发时机、类之间的交互及阅读入口。
 
 - [Planning System 与 Harness 整体设计说明](full_agent/planning_system/README.md)：计划、依赖、独立验收、修复与重新规划。
+
+- [RAG System 整体设计说明](full_agent/rag_system/README.md)：文档切分、索引发布、混合检索、来源校验和工具接入。

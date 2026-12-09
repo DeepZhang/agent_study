@@ -13,5 +13,8 @@ class MemoryConflict(MemoryError):
     """重放内容不一致，或调用方持有的版本已经过期。"""
 
 
-class SemanticUnavailable(MemoryError):
-    """模型或向量服务不可用，关系数据库中的记录仍然有效。"""
+from ..infrastructure.errors import SemanticUnavailable as InfrastructureSemanticUnavailable
+
+
+class SemanticUnavailable(MemoryError, InfrastructureSemanticUnavailable):
+    """保留记忆系统既有错误继承关系。"""

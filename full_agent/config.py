@@ -23,9 +23,7 @@ class ToolConfig:
 
 
 @dataclass(frozen=True)
-class MemoryConfig:
-    database_path: Path = CONFIG_PATH.parent / "full_agent/data/memory.sqlite3"
-    vector_path: Path = CONFIG_PATH.parent / "full_agent/data/memory_vectors"
+class EmbeddingConfig:
     model_cache_path: Path = CONFIG_PATH.parent / "full_agent/data/models"
     model_name: str = "BAAI/bge-small-zh-v1.5"
     model_revision: str = "7999e1d3359715c523056ef9478215996d62a620"
@@ -35,14 +33,20 @@ class MemoryConfig:
 
     def __post_init__(self) -> None:
         if type(self.semantic_enabled) is not bool or type(self.dimension) is not int or self.dimension <= 0:
-            raise ValueError("记忆语义开关必须是布尔值，向量维度必须是正整数")
+            raise ValueError("语义开关必须是布尔值，向量维度必须是正整数")
         for value in (self.model_name, self.model_revision):
             if not isinstance(value, str) or not value.strip():
                 raise ValueError("本地向量模型名称和版本不能为空")
         if re.fullmatch(r"[0-9a-f]{40}", self.model_revision) is None:
-            raise ValueError("记忆向量模型版本必须固定为 40 位小写提交 SHA，不能使用浮动分支或标签")
+            raise ValueError("向量模型版本必须固定为 40 位小写提交 SHA，不能使用浮动分支或标签")
         if not isinstance(self.query_instruction, str):
             raise ValueError("查询编码前缀必须是字符串")
+
+
+@dataclass(frozen=True)
+class MemoryConfig(EmbeddingConfig):
+    database_path: Path = CONFIG_PATH.parent / "full_agent/data/memory.sqlite3"
+    vector_path: Path = CONFIG_PATH.parent / "full_agent/data/memory_vectors"
 
 
 def _load_data(path: Path) -> dict:
@@ -103,3 +107,45 @@ def load_memory_config(path: Path = CONFIG_PATH) -> MemoryConfig:
             value = value.resolve()
         values[name] = value
     return MemoryConfig(**values)
+
+
+@dataclass(frozen=True)
+class RagConfig(EmbeddingConfig):
+    """复用固定模型配置；业务存储与 memory 完全分开。"""
+
+    database_path: Path = CONFIG_PATH.parent / "full_agent/data/rag.sqlite3"
+    vector_path: Path = CONFIG_PATH.parent / "full_agent/data/rag_vectors"
+    chunk_tokens: int = 360
+    overlap_tokens: int = 40
+    candidate_limit: int = 20
+    batch_size: int = 32
+    max_file_bytes: int = 10 * 1024 * 1024
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        for name in ("chunk_tokens", "overlap_tokens", "candidate_limit", "batch_size", "max_file_bytes"):
+            if type(getattr(self, name)) is not int:
+                raise ValueError("RAG 数量配置必须为整数")
+        if not 64 <= self.chunk_tokens <= 512 or not 0 <= self.overlap_tokens < self.chunk_tokens // 2:
+            raise ValueError("切分预算须为 64~512 token，重叠须小于预算一半")
+        if not 1 <= self.candidate_limit <= 200 or not 1 <= self.batch_size <= 128 or self.max_file_bytes < 1:
+            raise ValueError("RAG 候选数、批次或文件大小限制无效")
+
+
+def load_rag_config(path: Path = CONFIG_PATH) -> RagConfig:
+    settings = _load_data(path).get("rag", {})
+    if not isinstance(settings, dict):
+        raise ValueError("rag 配置必须是对象")
+    defaults = RagConfig()
+    if settings.keys() - defaults.__dataclass_fields__.keys():
+        raise ValueError("rag 配置包含未知字段")
+    values = {}
+    for name in defaults.__dataclass_fields__:
+        value = settings.get(name, getattr(defaults, name))
+        if name.endswith("_path"):
+            if not isinstance(value, (str, Path)) or not str(value).strip():
+                raise ValueError("RAG 路径必须为非空字符串")
+            value = Path(value)
+            value = (path.resolve().parent / value).resolve() if not value.is_absolute() else value.resolve()
+        values[name] = value
+    return RagConfig(**values)

@@ -142,7 +142,7 @@ Qdrant 每个 point 以 `version_id` 为 ID，payload 保存 user_id、memory_id
 | `manager.py` / `MemoryManager` | 统一业务入口，检查标识、大小及参数边界 | 调用方 |
 | `models.py` | MemoryRecord、WorkingMemory、ConversationMessage、RecallResult、IndexReport | 各层交换数据 |
 | `sqlite_store.py` / `SQLiteMemoryStore` | 管理表结构、归属、事务、版本与索引任务 | Manager、Retriever、Indexer |
-| `embedding.py` / `LocalEmbeddingClient` | 固定版本模型的加载、查询/原文编码和向量校验 | Retriever、Indexer |
+| `embedding.py` / `LocalEmbeddingClient` | 兼容导入入口；实现已提取到 infrastructure/embedding.py，保留集合身份 | Retriever、Indexer |
 | `vector_store.py` / `QdrantMemoryIndex` | 向量集合的创建、查询、写入和删除 | Retriever、Indexer |
 | `retrieval.py` / `MemoryRetriever` | 获取候选、回库校验、排名融合和降级提示 | Manager |
 | `indexer.py` / `MemoryIndexer` | 消费持久化任务，处理失败和过期版本 | Manager |
@@ -243,7 +243,7 @@ python3 -m unittest discover -s full_agent/tests -v
 RUN_LOCAL_EMBEDDING_TESTS=1 .venv/bin/python -m unittest discover -s full_agent/tests -v
 ```
 
-全工程当前共 91 项测试；记忆相关 17 项中包含 2 项真实模型集成测试，覆盖用户隔离、原始交互、消息幂等、
+全工程当前共 122 项测试；记忆相关 17 项中包含 2 项真实模型集成测试，覆盖用户隔离、原始交互、消息幂等、
 版本冲突、事务回滚、重启持久化、遗忘、索引重试、模型集合切换和超长输入拒绝。
 普通 Qdrant 测试使用明确标注的测试编码器，只验证索引及过滤规则；真实集成测试另行验证 BGE 的语义检索。
-规划与基础 Harness 已另行实现，阅读入口见 ../planning_system/README.md；完整上下文、RAG 和跨进程恢复仍待补齐。
+规划与基础 Harness 已另行实现，阅读入口见 ../planning_system/README.md；RAG 已独立实现，完整上下文和跨进程恢复仍待补齐。
