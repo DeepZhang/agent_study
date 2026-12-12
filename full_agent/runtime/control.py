@@ -7,6 +7,10 @@ from time import monotonic
 
 from ..planning_system.errors import InvalidModelOutput
 from ..planning_system.models import ExecutedTool
+from ..config import ContextConfig
+from ..context_system.adapters import history_items
+from ..context_system.factory import create_context_service
+from ..context_system.models import ContextBudget, ContextRequest
 
 
 class BudgetExceeded(Exception):
@@ -14,9 +18,11 @@ class BudgetExceeded(Exception):
 
 
 class RunControl:
-    def __init__(self, state, limits, memory=None, *, clock=monotonic):
+    def __init__(self, state, limits, memory=None, *, clock=monotonic, context_service=None, context_config=None):
         self.state, self.limits, self.memory, self.clock = state, limits, memory, clock
         self.deadline = clock() + limits.max_seconds
+        self.context_service = context_service if context_service is not None else create_context_service()
+        self.context_config = context_config if context_config is not None else ContextConfig()
 
     def check(self) -> None:
         if self.clock() >= self.deadline:
@@ -34,9 +40,27 @@ class RunControl:
             ctx = self.state.context
             self.memory.append_message(ctx.user_id, ctx.session_id, item, run_id=ctx.run_id)
 
-    def respond(self, model, request):
+    def respond(self, model, request, *, context_items=None):
+        self.check()
+        if set(request)-{'model','instructions','input','tools','max_output_tokens'}:
+            raise ValueError("当前上下文入口不支持这些请求字段")
         if len(json.dumps(request, ensure_ascii=False, allow_nan=False).encode()) > 1048576:
             raise InvalidModelOutput("本次请求超过学习版载荷上限，需要上下文系统压缩后再执行")
+        phase = {'planning':'plan','replanning':'replan','fixing':'fix','verifying':'verify'}.get(self.state.status.value,'build')
+        config = self.context_config
+        output_reserve = request.get('max_output_tokens',config.output_reserve)
+        budget = ContextBudget(config.window_tokens,output_reserve,config.safety_margin)
+        policy = getattr(self.context_service,'policy',None)
+        items = history_items(request.get('input',[]),getattr(policy,'recent_tool_groups',1))
+        items.extend(context_items or [])
+        snapshot = self.context_service.build(ContextRequest(self.state.context.run_id,
+            request.get('model',getattr(model,'model','')),request['instructions'],budget,items,
+            request.get('tools',[]),phase))
+        request = snapshot.request
+        self.record({'type':'context_snapshot','snapshot_id':snapshot.snapshot_id,'phase':phase,
+                     'estimated_input_tokens':snapshot.estimated_input_tokens,'counter':snapshot.counter,
+                     'selected_ids':snapshot.selected_ids,'excluded':snapshot.excluded,
+                     'compressed_ids':snapshot.compressed_ids})
         self.charge("model_call_count", "max_model_calls")
         self.record({"type": "model_request", "phase": self.state.status.value, "request": deepcopy(request)})
         response = model.respond(deepcopy(request))

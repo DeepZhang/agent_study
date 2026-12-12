@@ -6,7 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
-from ..config import MemoryConfig, load_config
+from ..config import MemoryConfig, ContextConfig, load_config, load_context_config
 from ..core.models import ExecutionContext
 from ..llm.client import ModelResponse
 from ..memory_system.factory import create_memory_service
@@ -98,9 +98,11 @@ def main():
     parser.add_argument("--live", action="store_true", help="显式使用根配置的真实 Responses API，可能产生费用")
     parser.add_argument("--config", type=Path, help="真实模型配置文件；默认根目录 config.json")
     args = parser.parse_args()
+    context_config = ContextConfig()
     if args.live:
         from ..llm.responses import ResponsesModelClient
         model = ResponsesModelClient(load_config(args.config) if args.config else load_config())
+        context_config = load_context_config(args.config) if args.config else load_context_config()
         print("使用真实 Responses API；任务为先计算12加8，再将结果乘以3。")
     else:
         model = DemonstrationModel()
@@ -111,7 +113,7 @@ def main():
         config = MemoryConfig(database_path=Path(directory)/"memory.sqlite3", semantic_enabled=False)
         with create_memory_service(config) as memory:
             services = AgentServices(create_planning_service(model), ModelStepExecutor(model, tools),
-                                     create_example_verifier(), memory=memory)
+                                     create_example_verifier(), memory=memory,context_config=context_config)
             state = AgentState(ExecutionContext("learner", str(uuid4()), str(uuid4())),
                                TaskSpec("先计算12加8，再把上一步结果乘以3", ("task_complete",)))
             Agent(services).run(state)

@@ -8,6 +8,7 @@ from jsonschema import Draft202012Validator
 
 from ..core.control import OperationControl
 from ..core.models import ExecutionContext, SourceRef
+from ..context_system.models import ContextItem
 from ..planning_system.errors import InvalidModelOutput
 from ..planning_system.models import ExecutedTool, Plan, PlanStep, StepAction, StepResult, TaskSpec, VerificationReport
 from ..planning_system.planner import json_response
@@ -47,8 +48,10 @@ class _ScopedTools:
 
 
 class ModelStepExecutor:
-    def __init__(self, model, tools):
+    def __init__(self, model, tools, *, context_provider=None):
         self.model, self.tools = model, tools
+        # 宿主可绑定当前用户的记忆/RAG 适配器；本模块不自动检索或变更身份。
+        self.context_provider = context_provider
 
     def capabilities(self):
         return [spec.name for spec in self.tools.list_specs()]
@@ -56,9 +59,13 @@ class ModelStepExecutor:
     def execute(self, task, plan, step, results, *, phase, feedback, previous_attempt, context, control):
         specs = [spec for spec in self.tools.list_specs() if spec.name in step.required_tools]
         scoped = _ScopedTools(self.tools, [spec.name for spec in specs])
+        extras = [ContextItem('previous:'+key,'history',asdict(value),SourceRef(value.artifact_id,'step_result'),
+            priority=4,relevance=0.5) for key,value in results.items() if key not in step.depends_on]
+        if self.context_provider is not None:
+            extras.extend(self.context_provider(context,task,step))
         history = [{"role": "user", "content": json.dumps({
             "task": asdict(task), "plan_revision": plan.revision, "step": asdict(step),
-            "verified_previous_results": {key: asdict(value) for key, value in results.items()},
+            "verified_previous_results": {key: asdict(value) for key, value in results.items() if key in step.depends_on},
             "phase": phase, "verification_failures": asdict(feedback) if feedback else None,
             "previous_attempt": asdict(previous_attempt) if previous_attempt else None,
             "output_schema": RESULT_SCHEMA,
@@ -75,7 +82,7 @@ class ModelStepExecutor:
                     "只输出符合用户消息中output_schema的JSON，不输出内部思维链。"
                 ),
                 "input": history, "tools": [to_responses_tool(spec) for spec in specs],
-            })
+            }, context_items=extras)
             if response.status != "completed":
                 raise InvalidModelOutput("执行模型响应未完成，不能继续执行工具或宣告完成")
             calls = [from_responses_call(item) for item in response.output if item.get("type") == "function_call"]

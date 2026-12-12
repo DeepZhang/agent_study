@@ -1,7 +1,7 @@
 # 模块化 Agent 学习工程
 
 当前已实现工具、记忆、规划、RAG 系统与 Plan/Build/Verify/Fix 基础 Runtime，
-可以运行独立验收的多步骤任务。上下文工程、长期记忆自动召回、完整日志后端和跨进程恢复仍待实现。
+可以运行独立验收的多步骤任务。上下文预算、整组选择与请求组装已接入；长期记忆自动召回、完整日志后端和跨进程恢复仍待实现。
 接口使用 Python `Protocol` 描述；后续新增实现类，不实例化协议，也不返回虚构结果。
 
 ## 查看骨架
@@ -17,13 +17,14 @@ python3 -m full_agent --check-config
 `base_url`、`key`，不打印值、不联网。现有配置、miniloop 和 toolloop 保持原样。
 记忆 Embedding 使用本地 CPU 模型，不假设生成模型服务同时支持 Embedding。
 
-安装 full_agent/requirements.txt 后，可运行四个独立演示：
+安装 full_agent/requirements.txt 后，可运行五个独立演示：
 
 ```bash
 python3 -m full_agent.tool_system
 python3 -m full_agent.memory_system
 python3 -m full_agent.planning_system
 python3 -m full_agent.rag_system
+python3 -m full_agent.context_system
 ```
 
 第二条演示 SQLite 记忆生命周期，不下载模型。真实本地语义演示、依赖安装和可选 memory 配置见
@@ -42,7 +43,7 @@ python3 -m full_agent.rag_system
 | `memory_system` | 已实现：会话/工作记忆、版本化事实、语义召回与索引同步 | MemoryRecord / WorkingMemory / MemoryService |
 | `planning_system` | 已实现：结构化计划、依赖、重规划及独立验收 | TaskSpec / Plan / PlanStep / VerificationReport / PlanningService |
 | `rag_system` | 已实现：文档切分、版本化索引、混合检索和来源校验 | Evidence / IngestReport / RagService |
-| `context_system` | GSSC、预算、压缩、请求组装与检查 | ContextItem / ContextBudget / ContextSnapshot / ContextService |
+| `context_system` | 已实现：预算、整组选择、旧工具历史预览、请求组装和快照 | ContextItem / ContextBudget / ContextSnapshot / ContextService |
 | `llm` | 已实现：可选 Responses API 适配、原生输出和用量 | ResponsesModelClient / ModelResponse / ModelClient |
 | `runtime` | 已实现：四阶段循环、执行限制、进程内快照 | AgentState / AgentServices / Agent / RunControl / CheckpointStore |
 | `observability` | 事件、轨迹和敏感字段过滤 | AgentEvent / EventSink |
@@ -60,7 +61,7 @@ python3 -m full_agent.rag_system
 记忆系统由 factory、manager、sqlite_store、embedding、vector_store、indexer 和 retrieval 组成。
 SQLite 保存原文、归属、版本和持久化索引任务；固定版本的本地 BGE 模型编码原文，Qdrant 本地模式保存向量。
 create_memory_service() 统一组装对象；调用方显式记录交互、保存确认事实并处理索引任务。
-向量命中必须回 SQLite 校验当前版本和有效状态，再由后续上下文系统筛选。
+向量命中必须回 SQLite 校验当前版本和有效状态，再由上下文系统筛选。
 规划系统负责计划和规则，Runtime 的 ModelStepExecutor 执行步骤，VerificationRegistry 独立验收。
 TaskSpec 固定原始要求；重新规划只复用仍有效的已验证结果，变化会沿依赖传播。
 其他系统随着实现增加再拆出 compression 等文件，不预建空文件。
@@ -77,7 +78,7 @@ CLI / main：加载配置、创建实现、注入依赖
                 |       +--------+-> Fix -> Verify
                 +---------- 重新规划 / 等待 / 预算耗尽
 
-RAG 工具可接入现有 Runtime，后续接入完整上下文：
+RAG 工具可接入现有 Runtime，每轮调用已接入上下文构建：
 
 记忆、计划、工具结果、检索证据 -> ContextRequest -> ContextSnapshot
 ContextSnapshot.request -> ModelClient -> 原生模型输出 -> Runtime
@@ -90,7 +91,7 @@ Runtime -> ToolService -> RAG 适配工具 -> RagService
 - 记忆负责保存与召回，上下文负责选择本轮使用的信息。
 - Runtime 持有执行限制；下层操作也需有超时，但不能自行无限重试。
 - 状态持久化与长期记忆是不同职责，当前 CheckpointStore 只提供进程内快照。
-- 当前输入按阶段直接组装；上图中的 ContextSnapshot 仍是后续接入约定；RAG 已能通过适配工具参与现有执行循环。
+- 当前规划、重规划与步骤执行的每轮请求均由 RunControl 构建 ContextSnapshot；RAG 通过工具接入，额外 Memory/RAG 候选可由宿主 context_provider 提供。
 
 ## 执行状态
 
@@ -106,9 +107,9 @@ created -> planning -> running -> verifying -> completed
 阶段调度和共享预算已经实现；步骤产物通过独立验收后才能解锁依赖步骤，任务结束前重新检查产物及整体验收规则。
 没有就绪步骤不代表完成，无法验证不等于通过。当前只启动新任务，不支持暂停后的中间状态恢复。
 
-## 后续上下文系统约定
+## 上下文系统已实现的约定
 
-1. Gather 收集 -> Select 筛选 -> Summarize 压缩 -> Construct 组装。
+1. 宿主 Gather 提供候选 -> Select 筛选 -> Summarize 旧工具历史预览 -> Construct 组装。
 2. 构建后校验总预算，统计指令、工具定义、参数和历史，预留输出及安全余量。
 3. 区分可信指令与外部资料，不把检索内容提升为系统指令。
 4. 模型原生输出按需保留，function_call 与 function_call_output 使用 call_id 对应。
@@ -132,7 +133,8 @@ created -> planning -> running -> verifying -> completed
 | 已完成 | 工具系统 | 注册、参数错误、正常执行和失败结果可单独验证 |
 | 已完成 | 独立记忆系统 | 版本、归属、重启、遗忘和真实本地语义召回可单独验证 |
 | 已完成 | 规划、模型适配与基础 Harness | 分步执行、修复、有限重规划和独立验收 |
-| 下一步 | 基础上下文与记忆召回接入 | 按预算选择当前任务信息和相关长期事实 |
+| 已完成 | 上下文预算与请求组装 | 必需项、完整交互组、阶段配额、快照及超预算停止 |
+| 下一步 | 自动记忆召回与写入策略 | 可信用户作用域、有效事实筛选与明确确认 |
 | 后续 | Runtime 状态存储 | 执行状态与记忆分离，实现恢复与副作用处理 |
 | 已完成 | RAG 系统 | 结构化切分、版本发布、FTS/向量混合召回和可追溯来源 |
 | 6 | 上下文压缩、恢复与评估 | 小预算任务、检查点恢复、固定任务回归 |
@@ -142,7 +144,21 @@ created -> planning -> running -> verifying -> completed
 
 常规测试：`python3 -m unittest discover -s full_agent/tests -v`。
 准备本地模型后，使用 `RUN_LOCAL_EMBEDDING_TESTS=1 .venv/bin/python -m unittest discover -s full_agent/tests -v`
-运行全部 122 项测试，包含 4 项真实模型集成测试。
+运行全部 148 项测试，包含 4 项真实模型集成测试。
 
 贯穿场景：根据本地 Agent 资料、已有学习进度和每天一小时的限制，
 生成三天学习计划、引用来源，并记住用户明确的学习进度。
+
+## 剩余模块与后续能力
+
+| 模块 / 能力 | 当前情况 | 后续具体作用 |
+| --- | --- | --- |
+| observability | 只有 EventSink 协议，工具/Runtime 已发事件 | 实现脱敏日志、JSONL 或查询后端，串联阶段、模型调用、工具耗时、失败与上下文快照 |
+| Runtime 持久化与恢复 | 只有进程内 CheckpointStore；会话记录不等于可恢复状态 | 保存计划、尝试、验证和执行记录，重启后恢复；对写入/Shell等副作用设计确认与幂等，防止重放 |
+| 记忆自动策略 | Memory 已实现；调用方显式存取 | 每步召回相关事实、跨会话提取候选记忆，决定何时确认、更新和遗忘，避免把模型猜测写成事实 |
+| 上下文高级压缩 | 已有预算筛选、旧工具预览、来源快照 | 增加自然语言摘要、来源取回、实际 usage 校准和溢出后的有限重规划，改善长任务连续性 |
+| 评估与回归 | 已有各系统自动测试；没有独立评估包 | 建立固定任务集，衡量任务成功率、RAG 命中、事实一致性、延迟与 token 成本 |
+| Skill / 多 Agent / 训练 | 未新增独立包 | 按任务需要封装可复用流程，之后再考虑协作和训练；不作为当前单 Agent 基础运行的前提 |
+
+推荐先补 observability，方便观察实际问题；再做状态恢复、自动记忆策略及基于数据的上下文优化。
+本次上下文完整设计见 [Context System 整体设计说明](context_system/README.md)。

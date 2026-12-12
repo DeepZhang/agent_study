@@ -149,3 +149,24 @@ def load_rag_config(path: Path = CONFIG_PATH) -> RagConfig:
             value = (path.resolve().parent / value).resolve() if not value.is_absolute() else value.resolve()
         values[name] = value
     return RagConfig(**values)
+
+
+@dataclass(frozen=True)
+class ContextConfig:
+    # 学习版的本地预算，宿主须按真实服务窗口调整；不从未知模型名猜测容量。
+    window_tokens: int = 32768
+    output_reserve: int = 4096
+    safety_margin: int = 1024
+
+    def __post_init__(self):
+        if any(type(v) is not int for v in (self.window_tokens,self.output_reserve,self.safety_margin)):
+            raise ValueError("上下文预算须为整数")
+        if self.output_reserve < 1 or self.safety_margin < 0 or self.window_tokens <= self.output_reserve+self.safety_margin:
+            raise ValueError("上下文窗口必须容纳输出预留、安全余量及输入")
+
+
+def load_context_config(path: Path = CONFIG_PATH) -> ContextConfig:
+    settings = _load_data(path).get('context',{})
+    if not isinstance(settings,dict) or settings.keys()-ContextConfig.__dataclass_fields__.keys():
+        raise ValueError("context 配置必须是只包含已知字段的对象")
+    return ContextConfig(**settings)

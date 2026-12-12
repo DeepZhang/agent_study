@@ -9,7 +9,7 @@ RAG System 把本地文档转成可以检索、追溯和校验版本的证据，
 它与记忆系统的区别是：记忆保存用户事实、偏好和会话进度；RAG 保存作为参考资料的文档。
 两者共用本地 Embedding 基础设施，但业务表、Qdrant 目录、集合和生命周期独立。
 它与上下文系统的区别是：RAG 返回候选证据，上下文系统再决定本轮放哪些证据、占多少 token。
-当前上下文系统仍是接口骨架。
+当前上下文预算和请求组装已接入 Runtime，宿主可显式注入候选证据。
 
 ```text
 导入入口 -> Loader -> StructuredChunker -> SQLite 暂存新版本
@@ -219,7 +219,7 @@ RAG 不调用生成模型或付费 Embedding API。Python 没有 C++ 编译步�
 RUN_LOCAL_EMBEDDING_TESTS=1 .venv/bin/python -m unittest discover -s full_agent/tests -q
 ```
 
-本次新增 31 项 RAG 相关测试，其中 2 项使用真实本地 BGE/Qdrant；全工程 122 项。
+本次新增 31 项 RAG 相关测试，其中 2 项使用真实本地 BGE/Qdrant；全工程 148 项。
 覆盖结构与长度预算、文字 PDF 来源、中文与标识符检索、版本发布、索引失败/重试/重启、查询缓存、
 用户与知识库隔离、旧向量过滤、删除、引用篡改以及现有 Responses 工具循环接入。
 未启用 RUN_LOCAL_EMBEDDING_TESTS 时跳过 4 项真实模型集成测试；这些测试不需要生成模型 API key。

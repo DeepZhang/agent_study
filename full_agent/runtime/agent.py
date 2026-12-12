@@ -9,6 +9,10 @@ from typing import Protocol
 from uuid import uuid4
 
 from ..core.models import AgentEvent, SourceRef
+from ..config import ContextConfig
+from ..context_system.errors import ContextOverflow
+from ..context_system.factory import create_context_service
+from ..context_system.service import ContextService
 from ..memory_system.service import MemoryService
 from ..observability.service import EventSink
 from ..planning_system.errors import InvalidModelOutput, InvalidPlan, PlanningError
@@ -32,7 +36,7 @@ class CheckpointStore(Protocol):
 
 @dataclass
 class AgentServices:
-    """入口组装依赖；RAG 可通过只读工具注入执行器，Context 尚待实现。"""
+    """入口组装依赖；上下文统一处理每轮模型请求，RAG 通过只读工具注入。"""
 
     planning: PlanningService
     execution: StepExecutionService
@@ -40,6 +44,8 @@ class AgentServices:
     checkpoints: CheckpointStore = field(default_factory=InMemoryCheckpointStore)
     memory: MemoryService | None = None
     events: EventSink | None = None
+    context: ContextService = field(default_factory=create_context_service)
+    context_config: ContextConfig = field(default_factory=ContextConfig)
 
 
 class Agent:
@@ -149,7 +155,8 @@ class Agent:
                 or state.artifacts or state.task_reports or state.transitions
                 or state.final_answer is not None or state.stop_reason is not None):
             raise ValueError("当前入口只接受干净的新任务状态，不支持从中间状态自动重放")
-        control = RunControl(state, self.limits, self.services.memory)
+        control = RunControl(state, self.limits, self.services.memory,
+            context_service=self.services.context,context_config=self.services.context_config)
         fixes, feedbacks, failures = set(), {}, {}
         try:
             if self.services.memory is not None:
@@ -261,6 +268,8 @@ class Agent:
                     fixes.update(affected)
                     feedbacks.update({key: report for key in affected})
                 self._save(state)
+        except ContextOverflow:
+            return self._finish(state, RunStatus.EXHAUSTED, "context_budget", control)
         except BudgetExceeded as error:
             return self._finish(state, RunStatus.EXHAUSTED, str(error), control)
         except PlanningError as error:
