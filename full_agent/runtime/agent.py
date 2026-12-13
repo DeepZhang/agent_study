@@ -8,7 +8,7 @@ import logging
 from typing import Protocol
 from uuid import uuid4
 
-from ..core.models import AgentEvent, SourceRef
+from ..core.models import SourceRef
 from ..config import ContextConfig
 from ..context_system.errors import ContextOverflow
 from ..context_system.factory import create_context_service
@@ -74,11 +74,12 @@ class Agent:
         control.record({"type": "agent_phase", "phase": status.value,
                         "plan_revision": state.plan.revision if state.plan else None})
         self._save(state)
-        if self.services.events is not None:
-            try:
-                self.services.events.emit(AgentEvent(state.context.run_id, "agent.phase", {"phase": status.value}))
-            except Exception:
-                logger.warning("阶段事件记录失败；未重放任务操作")
+        emitted = control.emit("agent.phase", {
+            "phase": status.value,
+            "plan_revision": state.plan.revision if state.plan else None,
+        })
+        if not emitted and self.services.events is not None:
+            logger.warning("阶段事件记录失败；未重放任务操作")
 
     def _finish(self, state, status, reason, control):
         state.status, state.stop_reason = status, reason
@@ -90,6 +91,15 @@ class Agent:
             self._save(state)
         except Exception:
             state.status, state.stop_reason, state.final_answer = RunStatus.FAILED, "state_persistence_failed", None
+        control.emit("agent.finished", {
+            "status": state.status.value,
+            "reason": state.stop_reason,
+            "model_calls": state.model_call_count,
+            "tool_calls": state.tool_call_count,
+            "fixes": state.fix_count,
+            "replans": state.replan_count,
+            "elapsed_ms": (control.clock() - control.started_at) * 1000,
+        }, span_id=control.root_span_id)
         return state
 
     def _replan(self, state, control, feedback, invalidated=()):
@@ -106,6 +116,12 @@ class Agent:
         reusable = {s.step_id for s in revised.steps if s.status == StepStatus.COMPLETED}
         state.results = {key: value for key, value in state.results.items() if key in reusable}
         control.record({"type": "agent_plan", "plan": asdict(revised)})
+        control.emit("plan.replanned", {
+            "revision": revised.revision,
+            "change_reason": revised.change_reason,
+            "step_ids": [step.step_id for step in revised.steps],
+            "invalidated_step_ids": list(invalidated),
+        })
         self._save(state)
 
     def _invalidate(self, state, ids):
@@ -128,11 +144,24 @@ class Agent:
 
     def _verify_step(self, state, step, result, control):
         control.check()
+        control.step_id = step.step_id
+        latest = next((attempt for attempt in reversed(state.attempts)
+                       if attempt.step_id == step.step_id), None)
+        control.attempt_id = latest.attempt_id if latest else None
         report = self.services.verification.verify_step(
             state.task, deepcopy(state.plan), deepcopy(step), deepcopy(result), deepcopy(state.results))
         control.check()
         self._check_report(report, state.plan, step.completion_criteria, {step.step_id: result.artifact_id}, step.step_id)
         control.record({"type": "verification_report", "report": asdict(report)})
+        control.emit("verification.completed", {
+            "scope": report.scope,
+            "step_id": report.step_id,
+            "plan_revision": report.plan_revision,
+            "passed": report.passed,
+            "unverifiable": report.unverifiable,
+            "checks": [{"check_id": check.check_id, "status": check.status.value}
+                        for check in report.checks],
+        })
         return report
 
     @staticmethod
@@ -156,7 +185,13 @@ class Agent:
                 or state.final_answer is not None or state.stop_reason is not None):
             raise ValueError("当前入口只接受干净的新任务状态，不支持从中间状态自动重放")
         control = RunControl(state, self.limits, self.services.memory,
-            context_service=self.services.context,context_config=self.services.context_config)
+            context_service=self.services.context, context_config=self.services.context_config,
+            events=self.services.events)
+        control.emit("agent.started", {
+            "goal": state.task.goal,
+            "acceptance_checks": list(state.task.acceptance_checks),
+            "limits": asdict(self.limits),
+        }, span_id=control.root_span_id)
         fixes, feedbacks, failures = set(), {}, {}
         try:
             if self.services.memory is not None:
@@ -172,6 +207,10 @@ class Agent:
                 state.task, self.services.execution.capabilities(), definitions, control=control)
             state.plan_history.append(deepcopy(state.plan))
             control.record({"type": "agent_plan", "plan": asdict(state.plan)})
+            control.emit("plan.created", {
+                "revision": state.plan.revision,
+                "step_ids": [step.step_id for step in state.plan.steps],
+            })
             while True:
                 control.check()
                 step = self.services.planning.next_step(state.plan)
@@ -192,12 +231,23 @@ class Agent:
                         self._invalidate(state, stale)
                         fixes.update(stale)
                         continue
+                    control.step_id = None
+                    control.attempt_id = None
                     report = self.services.verification.verify_task(state.task, deepcopy(state.plan), deepcopy(state.results))
                     control.check()
                     self._check_report(report, state.plan, state.task.acceptance_checks,
                                        {key: value.artifact_id for key, value in state.results.items()})
                     state.task_reports.append(report)
                     control.record({"type": "verification_report", "report": asdict(report)})
+                    control.emit("verification.completed", {
+                        "scope": report.scope,
+                        "step_id": report.step_id,
+                        "plan_revision": report.plan_revision,
+                        "passed": report.passed,
+                        "unverifiable": report.unverifiable,
+                        "checks": [{"check_id": check.check_id, "status": check.status.value}
+                                    for check in report.checks],
+                    })
                     if report.unverifiable:
                         return self._finish(state, RunStatus.FAILED, "verification_unavailable", control)
                     if report.passed:
@@ -220,8 +270,17 @@ class Agent:
                 control.charge("round_count", "max_rounds")
                 if phase == "fix":
                     control.charge("fix_count", "max_fixes")
+                control.step_id = step.step_id
+                control.attempt_id = str(uuid4())
                 step.status = StepStatus.RUNNING
                 self._transition(state, RunStatus.FIXING if phase == "fix" else RunStatus.RUNNING, control)
+                control.emit("step.started", {
+                    "step_id": step.step_id,
+                    "attempt_id": control.attempt_id,
+                    "phase": phase,
+                    "plan_revision": state.plan.revision,
+                    "required_tools": list(step.required_tools),
+                })
                 previous = (next((a.result for a in reversed(state.attempts) if a.step_id == step.step_id), None)
                             if phase == "fix" else None)
                 result = self.services.execution.execute(
@@ -234,14 +293,23 @@ class Agent:
                     raise InvalidModelOutput("步骤执行器未返回有效候选产物")
                 result.artifact_id = str(uuid4())
                 result.evidence.append(SourceRef(result.artifact_id, "step_output"))
-                attempt = StepAttempt(step.step_id, state.plan.revision, phase, deepcopy(result))
+                attempt = StepAttempt(step.step_id, state.plan.revision, phase, deepcopy(result),
+                                      attempt_id=control.attempt_id)
                 state.attempts.append(attempt)
                 state.artifacts.extend(deepcopy(result.evidence))
                 control.record({"type": "step_candidate", "step_id": step.step_id,
                                 "plan_revision": state.plan.revision, "phase": phase, "result": asdict(result)})
                 if result.action == StepAction.WAITING_USER:
+                    control.emit("step.completed", {
+                        "step_id": step.step_id, "attempt_id": attempt.attempt_id,
+                        "action": result.action.value, "artifact_id": result.artifact_id,
+                    })
                     return self._finish(state, RunStatus.WAITING_USER, result.reason or "user_input_required", control)
                 if result.action == StepAction.REPLAN:
+                    control.emit("step.completed", {
+                        "step_id": step.step_id, "attempt_id": attempt.attempt_id,
+                        "action": result.action.value, "artifact_id": result.artifact_id,
+                    })
                     self._replan(state, control, {"reason": result.reason, "step_id": step.step_id}, result.invalidated_step_ids)
                     fixes.clear()
                     feedbacks.clear()
@@ -250,6 +318,14 @@ class Agent:
                 self._transition(state, RunStatus.VERIFYING, control)
                 report = self._verify_step(state, step, result, control)
                 attempt.verification = report
+                control.emit("step.completed", {
+                    "step_id": step.step_id,
+                    "attempt_id": attempt.attempt_id,
+                    "phase": phase,
+                    "artifact_id": result.artifact_id,
+                    "verification_passed": report.passed,
+                    "action": "verified" if report.passed else "repair_required",
+                })
                 if report.unverifiable:
                     step.status = StepStatus.FAILED
                     return self._finish(state, RunStatus.FAILED, "verification_unavailable", control)

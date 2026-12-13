@@ -15,12 +15,13 @@ def main() -> None:
         print("根目录配置检查通过（model、base_url、key），未发送 API 请求。")
         return
 
-    print("full_agent：工具、记忆、规划、RAG 与基础 Harness 已实现；上下文预算与请求组装已接入。")
+    print("full_agent：工具、记忆、规划、RAG、上下文与 Observability 已实现；基础 Harness 已接通。")
     print("工具系统离线演示：python3 -m full_agent.tool_system")
     print("记忆系统离线演示：python3 -m full_agent.memory_system")
     print("规划与四阶段闭环演示：python3 -m full_agent.planning_system")
     print("RAG 文档检索演示：python3 -m full_agent.rag_system")
     print("上下文取舍演示：python3 -m full_agent.context_system")
+    print("Observability 事件演示：python3 -m full_agent.observability")
     print("\n模块状态：")
     for package, purpose in (
         ("llm", "已实现：可选 Responses API 适配"),
@@ -30,7 +31,7 @@ def main() -> None:
         ("rag_system", "已实现：结构化切分、版本发布、混合检索、可追溯证据与只读工具"),
         ("planning_system", "已实现：计划校验、依赖调度、重规划与独立验收"),
         ("runtime", "已实现：Plan/Build/Verify/Fix、共享预算与进程内快照；跨进程恢复待实现"),
-        ("observability", "事件、请求快照与执行轨迹"),
+        ("observability", "已实现：脱敏 JSONL/内存事件、run/span/call 查询与执行轨迹"),
     ):
         print(f"  {package}: {purpose}")
     print("\n整体说明：full_agent/README.md")

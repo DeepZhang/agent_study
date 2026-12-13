@@ -7,6 +7,7 @@ from time import perf_counter
 from typing import Callable
 
 from ..core.models import AgentEvent, ExecutionContext
+from ..observability.ids import new_span_id
 from ..observability.service import EventSink
 from .errors import ToolFailure
 from .models import ToolCall, ToolResult, ToolSpec
@@ -37,19 +38,24 @@ class ToolExecutor:
         """只向当前执行环境公开实际允许调用的工具。"""
         return [spec for spec in self.registry.list_specs() if self.policy.permits(spec)]
 
-    def _emit(self, context: ExecutionContext, name: str, payload: dict) -> None:
+    def _emit(self, context: ExecutionContext, name: str, payload: dict, *, span_id: str) -> None:
         if self.events is None:
             return
         try:
-            self.events.emit(AgentEvent(run_id=context.run_id, name=name, payload=payload))
+            self.events.emit(AgentEvent(run_id=context.run_id, name=name, payload=payload,
+                                       span_id=span_id, session_id=context.session_id))
         except Exception:
             # 日志后端失败不能触发工具重放，尤其是带副作用的动作。
             logger.warning("工具事件记录失败；未重试工具调用")
 
     def execute(self, call: ToolCall, context: ExecutionContext) -> ToolResult:
         start = perf_counter()
-        metadata = {"tool": call.name, "call_id": call.call_id}
-        self._emit(context, "tool.started", metadata.copy())
+        span_id = new_span_id()
+        metadata = {"tool": call.name, "tool_name": call.name,
+                    "call_id": call.call_id, "tool_id": call.call_id}
+        self._emit(context, "tool.started", metadata.copy(), span_id=span_id)
+        arguments_data = None
+        execution_started = False
         try:
             if not isinstance(call.call_id, str) or not call.call_id.strip():
                 raise ToolFailure("INVALID_CALL", "工具调用必须包含非空 call_id")
@@ -59,7 +65,9 @@ class ToolExecutor:
             if tool is None:
                 raise ToolFailure("UNKNOWN_TOOL", "请求的工具未注册")
             arguments = parse_arguments(call.arguments, tool.spec.parameters, self.max_arguments_bytes)
+            arguments_data = arguments
             self.policy.check(tool.spec)
+            execution_started = True
             data = tool.handler(**arguments)
             if inspect.isawaitable(data):
                 if inspect.iscoroutine(data):
@@ -84,5 +92,7 @@ class ToolExecutor:
         result.elapsed_ms = (perf_counter() - start) * 1000
         self._emit(context, "tool.completed" if result.success else "tool.failed",
                    {**metadata, "success": result.success, "error_code": result.error_code,
-                    "elapsed_ms": result.elapsed_ms})
+                    "elapsed_ms": result.elapsed_ms, "execution_started": execution_started,
+                    "arguments": arguments_data, "result": result.data if result.success else None},
+                   span_id=span_id)
         return result

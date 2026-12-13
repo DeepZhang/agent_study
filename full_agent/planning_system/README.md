@@ -257,7 +257,7 @@ API 密钥只用于创建 SDK 客户端，不写入请求体、状态或日志�
 RUN_LOCAL_EMBEDDING_TESTS=1 .venv/bin/python -m unittest discover -s full_agent/tests -v
 ```
 
-本次新增 34 项规划与 Runtime 测试，规划实现时全工程共 91 项；加入 RAG 与上下文系统后全工程共 148 项。
+本次新增 34 项规划与 Runtime 测试，规划实现时全工程共 91 项；加入 RAG 与上下文系统后全工程共 148 项，后续 Observability 增加 9 项后共 157 项。
 覆盖依赖检查、重规划与结果失效、步骤/全局修复、最终复查、旧报告拒绝、工具权限、预算、
 重复失败、保存失败不重放、SQLite 记录及真实 SDK 的本地模拟 HTTP 序列化。
 本次没有调用真实付费生成模型；真实模型模式保留为显式入口。

@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | `miniloop/` | 使用 OpenAI SDK 的 Responses API 完成最小模型调用 | 可运行；每次输入独立请求，不维护对话历史。 |
 | `toolloop/` | 手写“模型请求工具 → 本地执行 → 回传结果 → 继续或结束”的循环 | 可运行；包含计算器工具、逐轮输入输出和最多 10 轮的执行限制。 |
-| `full_agent/` | 按独立 system 划分完整 Agent 的能力边界 | 已实现工具、记忆、规划、RAG 与 Plan/Build/Verify/Fix 基础循环；上下文预算已接入，跨进程恢复待实现。 |
+| `full_agent/` | 按独立 system 划分完整 Agent 的能力边界 | 已实现工具、记忆、规划、RAG、上下文和 Observability，并接通 Plan/Build/Verify/Fix 循环；跨进程恢复待实现。 |
 
 ```text
 agent_study/
@@ -26,7 +26,7 @@ agent_study/
     ├── context_system/      # 已实现：上下文组装、预算、整组选择和快照
     ├── llm/                 # 可选 Responses API 适配
     ├── runtime/             # 四阶段循环、共享预算、进程内快照
-    ├── observability/       # 事件接口
+    ├── observability/       # 事件、JSONL/内存存储和 run/span/call 查询
     ├── core/                # 公共数据类型
     └── tests/               # 工具、记忆、规划与 Runtime 测试
 ```
@@ -171,17 +171,17 @@ python3 -m unittest discover -s full_agent/tests -v
 测试可离线运行，仅使用临时目录、本地测试 HTTP 服务和模拟搜索响应。当前执行器同步执行，不自动重试、不并发，也不提供强制中断普通 Python 函数的能力；Shell 工具在自己的子进程中实现超时与进程组清理。
 
 记忆系统新增会话及任务隔离、消息幂等、版本更新、事务回滚、重启、逻辑遗忘和索引恢复测试。
-缺少 Qdrant 时跳过对应可选测试。准备真实本地模型后，启用全部 148 项测试（含 4 项真实模型集成测试）：
+缺少 Qdrant 时跳过对应可选测试。准备真实本地模型后，启用全部 157 项测试（含 4 项真实模型集成测试）：
 
 ```bash
 RUN_LOCAL_EMBEDDING_TESTS=1 .venv/bin/python -m unittest discover -s full_agent/tests -v
 ```
 
-规划与 Runtime 新增 34 项测试，覆盖依赖、重规划、失效传播、修复、全局验收、预算、权限与保存失败不重放。可选 OpenAI SDK 用例使用本地模拟 HTTP，不调用付费生成模型。
+规划与 Runtime 新增 34 项测试，覆盖依赖、重规划、失效传播、修复、全局验收、预算、权限与保存失败不重放。Observability 新增 9 项测试，覆盖事件关联、JSONL 重启查询、默认脱敏、内容采集开关和 Runtime/工具接入。可选 OpenAI SDK 用例使用本地模拟 HTTP，不调用付费生成模型。
 
 ## 后续学习方向
 
-基础 Runtime 已支持按步骤执行、独立验收、修复和有限重规划，并可记录交互及工作进度。上下文预算已接入，接下来实现自动长期记忆召回、日志后端、持久化检查点和任务恢复；不自动把每轮对话写成长期事实。
+基础 Runtime 已支持按步骤执行、独立验收、修复和有限重规划，并可记录交互及工作进度。上下文预算和 JSONL 执行事件追踪已接入，接下来实现自动长期记忆召回、持久化检查点和任务恢复；不自动把每轮对话写成长期事实。
 
 详细设计与阅读入口：
 
@@ -194,6 +194,7 @@ RUN_LOCAL_EMBEDDING_TESTS=1 .venv/bin/python -m unittest discover -s full_agent/
 - [RAG System 整体设计说明](full_agent/rag_system/README.md)：文档切分、索引发布、混合检索、来源校验和工具接入。
 
 - [Context System 整体设计说明](full_agent/context_system/README.md)：System/User/Tool/历史取舍、预算、阶段配额、压缩和请求快照。
+- [Observability 整体设计说明](full_agent/observability/README.md)：事件 ID 与 span 的区别、执行链关联、JSONL 存储和按 run/span/call 查询。
 
 上下文离线演示：`python3 -m full_agent.context_system`。
 剩余模块的作用与顺序见 [工程后续能力](full_agent/README.md#剩余模块与后续能力)。

@@ -46,6 +46,7 @@ class StepAttempt:
     phase: str
     result: StepResult
     verification: VerificationReport | None = None
+    attempt_id: str = field(default_factory=lambda: str(uuid4()))
 
 
 @dataclass

@@ -190,4 +190,4 @@ RUN_LOCAL_EMBEDDING_TESTS=1 .venv/bin/python -m unittest discover -s full_agent/
 上下文演示使用小预算展示旧记录压缩和无关记忆排除，不访问 API。
 新增 26 项测试覆盖必需信息、工具 Schema 成本、组完整性、原生 reasoning、压缩来源、配额借用、
 缓存副本、淘汰、身份角色、配置、溢出不调用模型，以及完整 Harness 的规划/修复/重规划与候选资料接入。
-全工程共 148 项测试，其中 4 项真实 BGE 集成测试需显式启用并准备模型；其余无需生成模型 API。
+上下文实现时全工程共 148 项测试；当前 Observability 新增 9 项，总数为 157 项，其中 4 项真实 BGE 集成测试需显式启用并准备模型，其余无需生成模型 API。

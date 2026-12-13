@@ -3,7 +3,7 @@
 from copy import deepcopy
 from dataclasses import asdict
 import json
-from time import monotonic
+from time import monotonic, perf_counter
 
 from ..planning_system.errors import InvalidModelOutput
 from ..planning_system.models import ExecutedTool
@@ -11,16 +11,24 @@ from ..config import ContextConfig
 from ..context_system.adapters import history_items
 from ..context_system.factory import create_context_service
 from ..context_system.models import ContextBudget, ContextRequest
-
+from ..core.models import AgentEvent
+from ..observability.ids import new_span_id
+from ..observability.service import EventSink
 
 class BudgetExceeded(Exception):
     pass
 
 
 class RunControl:
-    def __init__(self, state, limits, memory=None, *, clock=monotonic, context_service=None, context_config=None):
+    def __init__(self, state, limits, memory=None, *, clock=monotonic, context_service=None,
+                 context_config=None, events: EventSink | None = None):
         self.state, self.limits, self.memory, self.clock = state, limits, memory, clock
-        self.deadline = clock() + limits.max_seconds
+        self.events = events
+        self.root_span_id = new_span_id()
+        self.started_at = clock()
+        self.step_id: str | None = None
+        self.attempt_id: str | None = None
+        self.deadline = self.started_at + limits.max_seconds
         self.context_service = context_service if context_service is not None else create_context_service()
         self.context_config = context_config if context_config is not None else ContextConfig()
 
@@ -40,6 +48,30 @@ class RunControl:
             ctx = self.state.context
             self.memory.append_message(ctx.user_id, ctx.session_id, item, run_id=ctx.run_id)
 
+    def emit(self, name: str, payload: dict, *, span_id: str | None = None,
+             parent_span_id: str | None = None) -> bool:
+        """发送可观测事件；后端故障不能重放或改变业务动作。"""
+        if self.events is None:
+            return True
+        try:
+            context = self.state.context
+            event_payload = {
+                "phase_status": self.state.status.value,
+                **({"step_id": self.step_id} if self.step_id else {}),
+                **({"attempt_id": self.attempt_id} if self.attempt_id else {}),
+                **deepcopy(payload),
+            }
+            resolved_parent = None if span_id == self.root_span_id else parent_span_id or self.root_span_id
+            self.events.emit(AgentEvent(
+                run_id=context.run_id, session_id=context.session_id, name=name,
+                payload=event_payload, span_id=span_id,
+                parent_span_id=resolved_parent,
+            ))
+            return True
+        except Exception:
+            # 事件后端是旁路能力，不能让一次日志故障重复工具或模型调用。
+            return False
+
     def respond(self, model, request, *, context_items=None):
         self.check()
         if set(request)-{'model','instructions','input','tools','max_output_tokens'}:
@@ -53,17 +85,81 @@ class RunControl:
         policy = getattr(self.context_service,'policy',None)
         items = history_items(request.get('input',[]),getattr(policy,'recent_tool_groups',1))
         items.extend(context_items or [])
-        snapshot = self.context_service.build(ContextRequest(self.state.context.run_id,
-            request.get('model',getattr(model,'model','')),request['instructions'],budget,items,
-            request.get('tools',[]),phase))
+        try:
+            snapshot = self.context_service.build(ContextRequest(self.state.context.run_id,
+                request.get('model',getattr(model,'model','')),request['instructions'],budget,items,
+                request.get('tools',[]),phase))
+        except Exception as error:
+            self.emit("context.failed", {
+                "phase": phase,
+                "model": request.get("model", getattr(model, "model", "")),
+                "error_type": type(error).__name__,
+            })
+            raise
         request = snapshot.request
         self.record({'type':'context_snapshot','snapshot_id':snapshot.snapshot_id,'phase':phase,
                      'estimated_input_tokens':snapshot.estimated_input_tokens,'counter':snapshot.counter,
                      'selected_ids':snapshot.selected_ids,'excluded':snapshot.excluded,
                      'compressed_ids':snapshot.compressed_ids})
+        self.emit("context.snapshot", {
+            "snapshot_id": snapshot.snapshot_id,
+            "phase": phase,
+            "estimated_input_tokens": snapshot.estimated_input_tokens,
+            "original_input_tokens": snapshot.original_input_tokens,
+            "counter": snapshot.counter,
+            "selected_count": len(snapshot.selected_ids),
+            "excluded_count": len(snapshot.excluded),
+            "compressed_count": len(snapshot.compressed_ids),
+            "selected_ids": snapshot.selected_ids,
+            "excluded": snapshot.excluded,
+            "compressed_ids": snapshot.compressed_ids,
+            "request": snapshot.request,
+        }, span_id=snapshot.snapshot_id)
         self.charge("model_call_count", "max_model_calls")
         self.record({"type": "model_request", "phase": self.state.status.value, "request": deepcopy(request)})
-        response = model.respond(deepcopy(request))
+        span_id = new_span_id()
+        model_name = request.get("model", getattr(model, "model", ""))
+        self.emit("model.started", {
+            "model": model_name,
+            "phase": phase,
+            "snapshot_id": snapshot.snapshot_id,
+            "input_items": len(request.get("input", [])) if isinstance(request.get("input"), list) else None,
+            "tools": len(request.get("tools", [])) if isinstance(request.get("tools"), list) else 0,
+            "max_output_tokens": request.get("max_output_tokens"),
+            "request": request,
+        }, span_id=span_id, parent_span_id=snapshot.snapshot_id)
+        started = perf_counter()
+        try:
+            response = model.respond(deepcopy(request))
+        except Exception as error:
+            self.emit("model.failed", {
+                "model": model_name,
+                "phase": phase,
+                "snapshot_id": snapshot.snapshot_id,
+                "elapsed_ms": (perf_counter() - started) * 1000,
+                "error_type": type(error).__name__,
+            }, span_id=span_id, parent_span_id=snapshot.snapshot_id)
+            raise
+        usage = response.usage if isinstance(getattr(response, "usage", None), dict) else {}
+        self.emit("model.completed", {
+            "model": model_name,
+            "phase": phase,
+            "snapshot_id": snapshot.snapshot_id,
+            "status": response.status,
+            "success": response.status == "completed",
+            "output_items": len(response.output),
+            "text_length": len(response.text.encode("utf-8")) if isinstance(response.text, str) else 0,
+            "elapsed_ms": (perf_counter() - started) * 1000,
+            "usage": usage,
+            "tool_call_ids": [item.get("call_id") for item in response.output
+                              if isinstance(item, dict) and item.get("type") == "function_call"
+                              and isinstance(item.get("call_id"), str)],
+            "tool_names": [item.get("name") for item in response.output
+                           if isinstance(item, dict) and item.get("type") == "function_call"
+                           and isinstance(item.get("name"), str)],
+            "output": response.output,
+            "text": response.text,
+        }, span_id=span_id, parent_span_id=snapshot.snapshot_id)
         for item in response.output:
             self.record(item)
         if not response.output and response.text:
