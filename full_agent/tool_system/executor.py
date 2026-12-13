@@ -9,6 +9,7 @@ from typing import Callable
 from ..core.models import AgentEvent, ExecutionContext
 from ..observability.ids import new_span_id
 from ..observability.service import EventSink
+from .approval import ApprovalDecision, ApprovalRequest, ToolApproval
 from .errors import ToolFailure
 from .models import ToolCall, ToolResult, ToolSpec
 from .policy import ToolPolicy
@@ -22,12 +23,19 @@ logger = logging.getLogger(__name__)
 class ToolExecutor:
     def __init__(self, registry: ToolRegistry | None = None, policy: ToolPolicy | None = None,
                  events: EventSink | None = None, *, max_arguments_bytes: int = 65536,
-                 max_output_bytes: int = 65536):
+                 max_output_bytes: int = 65536, approval: ToolApproval | None = None,
+                 approval_permissions: frozenset[str] = frozenset({"write", "destructive"})):
         if max_arguments_bytes <= 0 or max_output_bytes <= 0:
             raise ValueError("输入和输出长度限制必须为正数")
         self.registry = registry if registry is not None else ToolRegistry()
         self.policy = policy if policy is not None else ToolPolicy()
         self.events = events
+        self.approval = approval
+        if isinstance(approval_permissions, str):
+            raise ValueError("批准权限集合不能是字符串")
+        self.approval_permissions = frozenset(approval_permissions)
+        if not self.approval_permissions <= {"write", "destructive"}:
+            raise ValueError("批准权限只适用于 write 或 destructive")
         self.max_arguments_bytes = max_arguments_bytes
         self.max_output_bytes = max_output_bytes
 
@@ -37,6 +45,11 @@ class ToolExecutor:
     def list_specs(self) -> list[ToolSpec]:
         """只向当前执行环境公开实际允许调用的工具。"""
         return [spec for spec in self.registry.list_specs() if self.policy.permits(spec)]
+
+    def find_spec(self, name: str) -> ToolSpec | None:
+        """返回当前执行环境允许的工具定义，供预算与恢复策略检查。"""
+        registered = self.registry.get(name)
+        return registered.spec if registered is not None and self.policy.permits(registered.spec) else None
 
     def _emit(self, context: ExecutionContext, name: str, payload: dict, *, span_id: str) -> None:
         if self.events is None:
@@ -67,6 +80,17 @@ class ToolExecutor:
             arguments = parse_arguments(call.arguments, tool.spec.parameters, self.max_arguments_bytes)
             arguments_data = arguments
             self.policy.check(tool.spec)
+            if self.approval is not None and tool.spec.permission in self.approval_permissions:
+                decision = self.approval.decide(ApprovalRequest(
+                    context=context, spec=tool.spec, call=call, arguments=arguments
+                ))
+                if not isinstance(decision, ApprovalDecision):
+                    raise ToolFailure("INVALID_APPROVAL", "批准器返回了无效结果")
+                if not decision.approved:
+                    raise ToolFailure(
+                        decision.code or "APPROVAL_DENIED",
+                        decision.reason or "敏感工具调用未获批准",
+                    )
             execution_started = True
             data = tool.handler(**arguments)
             if inspect.isawaitable(data):

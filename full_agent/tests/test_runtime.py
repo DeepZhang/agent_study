@@ -5,12 +5,13 @@ import importlib.util
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import time
+from threading import Event
 from types import SimpleNamespace
 import unittest
 from uuid import uuid4
 
 from full_agent.config import MemoryConfig, ModelConfig
-from full_agent.core.models import ExecutionContext
+from full_agent.core.models import ExecutionContext, SourceRef
 from full_agent.llm.client import ModelResponse
 from full_agent.llm.responses import ResponsesModelClient
 from full_agent.memory_system.factory import create_memory_service
@@ -18,15 +19,19 @@ from full_agent.planning_system.__main__ import DemonstrationModel, create_examp
 from full_agent.planning_system.factory import create_planning_service
 from full_agent.planning_system.manager import PlanningManager
 from full_agent.planning_system.models import (CheckDefinition, CheckResult, StepAction, StepResult,
-    StepStatus, TaskSpec, VerificationStatus)
+    ExecutedTool, StepStatus, TaskSpec, VerificationReport, VerificationStatus)
 from full_agent.planning_system.verification import VerificationRegistry
 from full_agent.runtime.agent import Agent, AgentServices
 from full_agent.runtime.control import BudgetExceeded, RunControl
 from full_agent.runtime.execution import ModelStepExecutor
 from full_agent.runtime.models import AgentState, RunLimits, RunStatus
+from full_agent.runtime.leases import RuntimeLeaseUnavailable
+from full_agent.runtime.sqlite_store import SQLiteCheckpointStore
+from full_agent.runtime.tasks import BackgroundTaskService
 from full_agent.tool_system.builtin.calculator import CALCULATOR_SPEC, calculate
 from full_agent.tool_system.executor import ToolExecutor
 from full_agent.tool_system.models import ToolCall, ToolSpec
+from full_agent.tool_system.models import ToolResult
 from full_agent.tool_system.policy import ToolPolicy
 from full_agent.tests.test_planning_system import FixedGenerator
 
@@ -395,7 +400,7 @@ class ModelExecutionTest(unittest.TestCase):
         data["steps"][0]["required_tools"] = ["calculate"]
         class BrokenCheckpoint:
             def save(self, state):
-                if state.tool_call_count:
+                if state.executed_calls:
                     raise OSError("storage unavailable")
         agent = Agent(AgentServices(PlanningManager(FixedGenerator(data)), ModelStepExecutor(model, tools),
                                    registry_for(), checkpoints=BrokenCheckpoint()))
@@ -405,6 +410,141 @@ class ModelExecutionTest(unittest.TestCase):
         self.assertEqual(state.status, RunStatus.FAILED)
         self.assertEqual(calls, ["c1"])
         self.assertIn("c1", state.executed_calls)
+    def test_sqlite_roundtrip_executed_calls_and_fix_feedback(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "runtime.db"
+            store = SQLiteCheckpointStore(path)
+            self.addCleanup(store.close)
+            state = state_for()
+            state.status, state.stop_reason = RunStatus.FAILED, "test"
+            state.executed_calls["call"] = ExecutedTool(
+                "calculate", "{}", ToolResult("call", True, {"result": 3})
+            )
+            state.failure_counts["failure"] = 2
+            store.save(state)
+            loaded = store.load(state.context.run_id)
+            self.assertEqual(loaded.executed_calls["call"].result.data, {"result": 3})
+            self.assertEqual(loaded.failure_counts, {"failure": 2})
+
+    def test_unsupported_schema_and_oversized_state_are_rejected(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "runtime.db"
+            store = SQLiteCheckpointStore(path, max_state_bytes=1024)
+            self.addCleanup(store.close)
+            state = state_for()
+            state.history = [{"value": "x" * 2000}]
+            with self.assertRaisesRegex(ValueError, "runtime_state_too_large"):
+                store.save(state)
+            store.connection.execute(
+                "INSERT INTO runtime_checkpoints VALUES(?,?,?,?,?,?)",
+                ("bad", "u", "s", "created", '{"schema_version":99}', "now"),
+            )
+            with self.assertRaisesRegex(ValueError, "不支持的 Runtime 状态版本"):
+                store.load("bad")
+
+    def test_lease_is_exclusive_and_checked_save_rejects_old_owner(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "runtime.db"
+            store = SQLiteCheckpointStore(path)
+            self.addCleanup(store.close)
+            owner = store.acquire_lease("run", ttl_seconds=30)
+            self.assertIsNotNone(owner)
+            other = SQLiteCheckpointStore(path)
+            self.assertIsNone(other.acquire_lease("run", ttl_seconds=30))
+            other.close()
+            state = state_for()
+            state.context = ExecutionContext("user", "session", "run")
+            with self.assertRaisesRegex(RuntimeError, "runtime_lease_lost"):
+                store.save_checked(state, "not-owner")
+            store.release_lease("run", owner)
+
+    def test_resume_preserves_completed_steps_and_uses_saved_failure_feedback(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "runtime.db"
+            store = SQLiteCheckpointStore(path)
+            state = state_for()
+            state.context = ExecutionContext("user", str(uuid4()), str(uuid4()))
+            control = RunControl(state, RunLimits())
+            plan = PlanningManager(FixedGenerator(plan_data(True))).create_plan(
+                state.task, [], registry_for().list_definitions(), control=control
+            )
+            plan.steps[0].status = StepStatus.COMPLETED
+            plan.steps[0].results = [SourceRef("a-result", "step_output")]
+            result = StepResult("ok", artifact_id="a-result")
+            state.plan, state.plan_history = plan, [deepcopy(plan)]
+            state.results["a"] = result
+            state.status = RunStatus.RUNNING
+            state.fixes.add("b")
+            state.feedbacks["b"] = VerificationReport("step", plan.revision, [], "b", {"b": "old"})
+            store.save(state)
+            executor = FunctionExecutor()
+            agent = Agent(AgentServices(
+                PlanningManager(FixedGenerator(plan_data(True))), executor,
+                registry_for(), checkpoints=store,
+            ))
+            resumed = agent.resume(state.context.run_id)
+            self.assertEqual(resumed.status, RunStatus.COMPLETED)
+            self.assertEqual([call[0] for call in executor.calls], ["b"])
+            self.assertEqual([call[1] for call in executor.calls], ["fix"])
+            store.close()
+
+    def test_unknown_non_idempotent_side_effect_fails_closed_and_idempotent_retries(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "runtime.db"
+            for idempotent, expected in ((False, RunStatus.FAILED), (True, RunStatus.COMPLETED)):
+                store = SQLiteCheckpointStore(path)
+                state = state_for()
+                state.context = ExecutionContext("user", str(uuid4()), str(uuid4()))
+                control = RunControl(state, RunLimits())
+                plan = PlanningManager(FixedGenerator(plan_data())).create_plan(
+                    state.task, [], registry_for().list_definitions(), control=control
+                )
+                plan.steps[0].status = StepStatus.RUNNING
+                state.plan, state.plan_history, state.status = plan, [deepcopy(plan)], RunStatus.RUNNING
+                state.in_flight_tool = {
+                    "call_id": "c1", "name": "write", "arguments": "{}",
+                    "permission": "write", "idempotent": idempotent,
+                }
+                store.save(state)
+                agent = Agent(AgentServices(
+                    PlanningManager(FixedGenerator(plan_data())), FunctionExecutor(),
+                    registry_for(), checkpoints=store,
+                ))
+                resumed = agent.resume(state.context.run_id)
+                self.assertEqual(resumed.status, expected)
+                if not idempotent:
+                    self.assertEqual(resumed.stop_reason, "side_effect_uncertain")
+                store.close()
+
+    def test_background_task_cancel_stops_at_next_cooperative_boundary(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "runtime.db"
+            store = SQLiteCheckpointStore(path)
+            release = Event()
+            def work(*args, **kwargs):
+                release.wait(timeout=2)
+                return StepResult("ok")
+            def factory():
+                return Agent(AgentServices(
+                    PlanningManager(FixedGenerator(plan_data())),
+                    FunctionExecutor(work), registry_for(), checkpoints=store,
+                    lease_ttl_seconds=5,
+                ))
+            service = BackgroundTaskService(factory, store)
+            state = state_for()
+            try:
+                service.submit(state)
+                time.sleep(0.03)
+                service.cancel(state.context.run_id, "user stopped the task")
+                release.set()
+                result = service.wait(state.context.run_id)
+                self.assertEqual(result.status, RunStatus.CANCELLED)
+                self.assertEqual(result.stop_reason, "user stopped the task")
+                self.assertEqual(service.status(state.context.run_id).status, RunStatus.CANCELLED)
+            finally:
+                release.set()
+                service.shutdown()
+                store.close()
 
     def test_full_offline_harness_with_real_tools_and_sqlite_memory(self):
         with TemporaryDirectory() as directory:

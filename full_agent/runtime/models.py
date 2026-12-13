@@ -1,6 +1,7 @@
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
+from uuid import uuid4
 
 from ..core.models import ExecutionContext, SourceRef
 from ..planning_system.models import ExecutedTool, Plan, StepResult, TaskSpec, VerificationReport
@@ -14,6 +15,7 @@ class RunStatus(str, Enum):
     VERIFYING = "verifying"
     FIXING = "fixing"
     WAITING_USER = "waiting_user"
+    CANCELLED = "cancelled"
     COMPLETED = "completed"
     FAILED = "failed"
     EXHAUSTED = "exhausted"
@@ -70,6 +72,12 @@ class AgentState:
     transitions: list[str] = field(default_factory=list)
     final_answer: str | None = None
     stop_reason: str | None = None
+    fixes: set[str] = field(default_factory=set)
+    feedbacks: dict[str, VerificationReport] = field(default_factory=dict)
+    failure_counts: dict[str, int] = field(default_factory=dict)
+    in_flight_tool: dict[str, Any] | None = None
+    cancel_requested: bool = False
+    cancel_reason: str = ""
 
     @property
     def goal(self) -> str:

@@ -51,9 +51,10 @@ def history_items(history, recent_groups=1):
 
 def evidence_items(evidence):
     return [ContextItem('rag:'+e.chunk_id,'rag',asdict(e),e.source,relevance=1/(rank+1),
-        trust_level='external_data') for rank,e in enumerate(evidence)]
+        trust_level='external_data',source_version=e.version_id) for rank,e in enumerate(evidence)]
 
 
 def memory_items(records):
     return [ContextItem('memory:'+r.memory_id+':'+str(r.version_id),'memory',asdict(r),r.source,
-        relevance=1/(rank+1),valid=r.active,trust_level='external_data') for rank,r in enumerate(records)]
+        relevance=1/(rank+1),valid=r.active,trust_level='external_data',
+        source_version=r.version_id) for rank,r in enumerate(records)]

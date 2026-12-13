@@ -5,16 +5,19 @@ from copy import deepcopy
 import math
 
 from .builder import build_payload, validate_native
-from .compression import HistoryCompressor
+from .compression import HistoryCompressor, InMemoryCompressionSourceStore
 from .errors import ContextError, ContextOverflow
 from .policy import category
 from .token_counter import json_text
 
 
 class ContextSelector:
-    def __init__(self, counter, policy):
+    def __init__(self, counter, policy, compression_sources=None, summarizer=None):
         self.counter, self.policy = counter,policy
-        self.compressor = HistoryCompressor()
+        self.compressor = summarizer or HistoryCompressor()
+        if not hasattr(self.compressor, "summarize") and not hasattr(self.compressor, "compress"):
+            raise ValueError("上下文摘要器必须实现 summarize 或 compress")
+        self.compression_sources = compression_sources or InMemoryCompressionSourceStore()
 
     def select(self, request):
         items = deepcopy(request.items)
@@ -88,8 +91,11 @@ class ContextSelector:
             for number,unit in enumerate(candidates):
                 if any(i.required or i.active for i in unit):
                     continue
-                compressed = [self.compressor.compress(i) for i in unit]
+                operation = getattr(self.compressor, "summarize", None) or self.compressor.compress
+                compressed = [operation(i) for i in unit]
                 if all(compressed) and count([compressed]) < count([unit]):
+                    for old,new in zip(unit,compressed):
+                        self.compression_sources.save(old,new)
                     candidates[number] = compressed
                     for old,new in zip(unit,compressed):
                         positions[new.item_id] = positions[old.item_id]

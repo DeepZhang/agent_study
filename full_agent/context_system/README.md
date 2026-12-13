@@ -90,7 +90,8 @@ token_estimate 字段仅为兼容的提示信息，不信任调用方估计；�
 
 预警线用于提前整理，不意味着一定要削到 80% 以下。较旧交互若未压缩仍然可放下，不强制丢失原文。
 必需内容放不下时 Runtime 结束为 exhausted / context_budget，不计一次模型调用，也不会自动修改任务或循环重试。
-自动缩小步骤、选择更大窗口模型、额外询问用户仍由未来宿主恢复策略决定。
+本轮已实现一次确定性的恢复边界：先整组压缩旧工具历史，再排除可选资料；仍放不下就停止。
+缩小步骤、切换更大窗口模型或向用户询问由上层任务策略决定，ContextManager 不擅自修改任务契约。
 
 ### 2.4 第一版压缩的具体边界
 
@@ -99,8 +100,12 @@ token_estimate 字段仅为兼容的提示信息，不信任调用方估计；�
 预览明确声明“不是已验收事实”；其 source 指向原始工具调用 ID，可从 Runtime 的 executed_calls/原始请求历史查回。
 不输出、总结或推测 opaque reasoning 的内部内容。
 
-摘要后体积没有变小就不用摘要。当前不自动摘要任意自然语言长对话，不调用摘要模型，不把压缩写回长期记忆。
-自然语言语义摘要、摘要缓存持久化、按来源主动取回旧原文后续扩展；第一版不会声称预览等价于完整信息。
+摘要后体积没有变小就不用摘要。`Summarizer` 是可注入协议，默认使用确定性预览；
+宿主可换成受控摘要器，但当前不会隐式联网或把摘要写回长期记忆。
+每份摘要包含 original_item_id、source_id、原文 SHA-256 与 retrieval_key；
+`InMemoryCompressionSourceStore` 保存有界原文副本，`resolve_compressed(summary_item_id)` 可按摘要 ID 取回。
+生产环境可用文件或对象存储实现同一 `CompressionSourceStore` 协议。
+无论实现方式如何，摘要都不等价于完整原文，也不能替代验收证据。
 当前工具结果太大时明确预算失败；工具端分页、限长和产物引用仍是源头控制办法。
 
 ### 2.5 token 计数、快照与数据边界
@@ -108,7 +113,9 @@ token_estimate 字段仅为兼容的提示信息，不信任调用方估计；�
 生成模型不复用 BGE tokenizer。默认 ConservativeTokenCounter 使用 JSON 的 UTF-8 字节数加固定开销保守估算，
 标记为 estimate；不是服务端精确 token 计数，对未知协议开销仍须安全余量。
 可选 TiktokenCounter 由宿主明确指定 encoding（需另装 tiktoken），也标记协议估算，不根据自定义模型名猜编码。
-服务端实际 usage 可用于后续校准；本次没有实现自动校准。
+RunControl 会把 Responses `usage.input_tokens` 记入历史，并交给 `UsageCalibrator`。
+校准器只调整未来请求的安全余量；旧快照中的 estimated_input_tokens 保持原值，
+另存 actual_input_tokens 与 usage_error_ratio，便于区分估算、真实反馈和新预算。
 
 快照默认仅存在当前进程，最多 32 份、总计 8 MiB，返回深拷贝避免外部修改内部状态。
 快照含实际请求、阶段、原始/最终估算、各类用量、选入项、排除原因、摘要覆盖关系和协议检查结果。
@@ -129,6 +136,8 @@ token_estimate 字段仅为兼容的提示信息，不信任调用方估计；�
 | selection.py / ContextSelector | 必需预算、去重、整组选择、配额借用 | Manager |
 | policy.py / ContextPolicy | 预警线、近期保护组数、相关性与阶段配额 | Selector / RunControl |
 | compression.py / HistoryCompressor | 已完成工具历史的确定性有损预览 | Selector |
+| compression.py / Summarizer、CompressionSourceStore | 可替换摘要协议和有界原文取回 | Selector / Manager |
+| calibration.py / UsageCalibrator | 学习实际 usage 误差并调整未来安全余量 | Manager / RunControl |
 | builder.py | 保留原生项、包装资料、检查调用关系 | Selector / Manager |
 | token_counter.py | 请求级生成模型计数接口与估算实现 | Manager / Selector |
 | snapshot_store.py / InMemorySnapshotStore | 按数量与字节限制保存进程内快照 | Manager |
@@ -139,6 +148,8 @@ context = create_context_service()
 snapshot = context.build(context_request)
 payload = snapshot.request
 saved = context.inspect(snapshot.snapshot_id)
+original = context.resolve_compressed(summary_item_id)
+context.observe_usage(snapshot.snapshot_id, model_response.usage)
 ```
 
 ## 4. 怎么接到现有 Agent，代码从哪里看
@@ -188,6 +199,6 @@ RUN_LOCAL_EMBEDDING_TESTS=1 .venv/bin/python -m unittest discover -s full_agent/
 ```
 
 上下文演示使用小预算展示旧记录压缩和无关记忆排除，不访问 API。
-新增 26 项测试覆盖必需信息、工具 Schema 成本、组完整性、原生 reasoning、压缩来源、配额借用、
-缓存副本、淘汰、身份角色、配置、溢出不调用模型，以及完整 Harness 的规划/修复/重规划与候选资料接入。
-上下文实现时全工程共 148 项测试；当前 Observability 新增 9 项，总数为 157 项，其中 4 项真实 BGE 集成测试需显式启用并准备模型，其余无需生成模型 API。
+新增测试覆盖必需信息、工具 Schema 成本、组完整性、原生 reasoning、压缩来源与原文摘要、
+配额借用、快照隔离、identity/role 边界、实际 usage 校准和溢出停止。
+加入 Runtime、自动记忆、评估和可靠性增量后，当前全工程共 174 项测试；其中 4 项真实本地 BGE 集成测试需显式启用并准备模型。

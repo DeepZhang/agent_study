@@ -3,6 +3,7 @@ import unittest
 from dataclasses import replace
 
 from full_agent.core.models import ExecutionContext
+from full_agent.tool_system.approval import ApprovalDecision, CallbackApproval
 from full_agent.tool_system.adapters import (
     from_responses_call,
     to_responses_output,
@@ -115,6 +116,44 @@ class ToolSystemTest(unittest.TestCase):
 
         self.assertEqual(result.error_code, "EXECUTION_ERROR")
         self.assertNotIn("secret", result.error)
+
+    def test_sensitive_tool_requires_explicit_approval_and_denial_is_auditable(self):
+        calls, requests = [], []
+        spec = ToolSpec("write_note", "write note", EMPTY_SCHEMA, permission="write")
+        def approval(request):
+            requests.append(request)
+            return ApprovalDecision(False, "用户没有批准写入")
+        executor = ToolExecutor(
+            policy=ToolPolicy(
+                allowed_tools=frozenset({"write_note"}),
+                allowed_permissions=frozenset({"write"}),
+            ),
+            approval=CallbackApproval(approval),
+        )
+        executor.register(spec, lambda: calls.append("write"))
+        result = executor.execute(ToolCall("call-1", "write_note", "{}"), CONTEXT)
+        self.assertEqual(result.error_code, "APPROVAL_DENIED")
+        self.assertEqual(result.error, "用户没有批准写入")
+        self.assertEqual(calls, [])
+        self.assertEqual(requests[0].call.call_id, "call-1")
+
+    def test_approval_does_not_change_readonly_or_approved_write_execution(self):
+        calls = []
+        executor = ToolExecutor(
+            policy=ToolPolicy(
+                allowed_tools=frozenset({"read_note", "write_note"}),
+                allowed_permissions=frozenset({"read_only", "write"}),
+            ),
+            approval=CallbackApproval(lambda _: True),
+        )
+        executor.register(ToolSpec("read_note", "read", EMPTY_SCHEMA), lambda: calls.append("read"))
+        executor.register(
+            ToolSpec("write_note", "write", EMPTY_SCHEMA, permission="write"),
+            lambda: calls.append("write"),
+        )
+        self.assertTrue(executor.execute(ToolCall("r", "read_note", "{}"), CONTEXT).success)
+        self.assertTrue(executor.execute(ToolCall("w", "write_note", "{}"), CONTEXT).success)
+        self.assertEqual(calls, ["read", "write"])
 
     def test_non_serializable_output_fails(self):
         executor = ToolExecutor(policy=ToolPolicy(allowed_tools=frozenset({"bad_output"})))

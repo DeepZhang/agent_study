@@ -13,6 +13,7 @@ Memory System 负责把交互经历和已经确认的事实保存下来，并在
 
 记忆系统提供“保存和召回”；上下文系统随后决定“本轮选哪些信息、用多少 token、怎样组装”。
 本版不自动总结整段对话，不自行判断什么值得永久保存，也不实现 Agent 主循环。
+自动策略只在调用方明确提供候选抽取器时写入长期事实。
 工作记忆保存成功也不等于完成了 Runtime 检查点：执行位置、工具副作用和恢复策略仍需 Runtime 管理。
 
 ## 二、实现思路：架构上的技术要点
@@ -137,8 +138,8 @@ Qdrant 每个 point 以 `version_id` 为 ID，payload 保存 user_id、memory_id
 
 | 文件 / 类 | 作用 | 主要被谁调用 |
 | --- | --- | --- |
-| `factory.py` / `create_memory_service` | 根据 MemoryConfig 创建并连接存储、编码器、索引、召回器和管理器 | CLI、未来 Runtime |
-| `service.py` / `MemoryService` | 定义调用方依赖的协议，不负责实例化 | 未来 Runtime |
+| `factory.py` / `create_memory_service` | 根据 MemoryConfig 创建并连接存储、编码器、索引、召回器和管理器 | CLI、Runtime |
+| `service.py` / `MemoryService` | 定义调用方依赖的协议，不负责实例化 | Runtime / AutomaticMemory |
 | `manager.py` / `MemoryManager` | 统一业务入口，检查标识、大小及参数边界 | 调用方 |
 | `models.py` | MemoryRecord、WorkingMemory、ConversationMessage、RecallResult、IndexReport | 各层交换数据 |
 | `sqlite_store.py` / `SQLiteMemoryStore` | 管理表结构、归属、事务、版本与索引任务 | Manager、Retriever、Indexer |
@@ -146,6 +147,7 @@ Qdrant 每个 point 以 `version_id` 为 ID，payload 保存 user_id、memory_id
 | `vector_store.py` / `QdrantMemoryIndex` | 向量集合的创建、查询、写入和删除 | Retriever、Indexer |
 | `retrieval.py` / `MemoryRetriever` | 获取候选、回库校验、排名融合和降级提示 | Manager |
 | `indexer.py` / `MemoryIndexer` | 消费持久化任务，处理失败和过期版本 | Manager |
+| `policy.py` / `AutomaticMemory` | 步骤前按用户召回，验证后处理调用方明确候选 | Runtime / ModelStepExecutor |
 | `errors.py` | 定义不可访问、更新冲突、语义不可用等错误 | 调用方判断如何处理 |
 | `__main__.py` | 展示保存、更新、重开和遗忘的完整生命周期 | 学习入口 |
 
@@ -183,7 +185,28 @@ Qdrant 每个 point 以 `version_id` 为 ID，payload 保存 user_id、memory_id
 | 用户明确确认、修正或要求遗忘 | remember / forget，不是每轮全部写长期记忆 |
 | 长期记忆写入之后、空闲期或显式维护时 | 按批次 process_index_jobs |
 
-基础 Runtime 已接入 session/run、原始交互和工作进度保存；长期记忆召回、确认写入及索引维护仍需调用方显式触发。
+基础 Runtime 已接入 session/run、原始交互和工作进度保存。
+`policy.py / AutomaticMemory` 可自动执行步骤前召回与验证后候选处理：
+
+```text
+Task + Step + Fix feedback
+          |
+          v
+AutomaticMemory.recall_for_execution()
+          |
+   当前 user 的有效记录 -> 去重 -> ContextItem(kind=memory)
+          |
+      模型执行与独立验收
+          |
+   失败：不写长期记忆
+   通过：CandidateExtractor 明确提交候选 -> expected_version_id -> remember
+```
+
+自动召回只接受与可信 `ExecutionContext.user_id` 一致的当前有效记录。
+长期写入默认关闭候选抽取；模型生成的自由文本不会被自行升级为事实。
+调用方可用 `MemoryCandidate` 明确提交“用户明确陈述”“调用方提供的事实”或“已验证产物”。
+版本冲突保留为后处理报告，不静默覆盖；遗忘仍需显式 `forget()`。
+索引维护仍由 `process_index_jobs()` 在空闲期或维护入口按批次执行。
 
 ### 3. 运行和阅读顺序
 
@@ -243,7 +266,8 @@ python3 -m unittest discover -s full_agent/tests -v
 RUN_LOCAL_EMBEDDING_TESTS=1 .venv/bin/python -m unittest discover -s full_agent/tests -v
 ```
 
-记忆系统实现时全工程共 148 项测试；当前加上 Observability 9 项后总计 157 项。记忆相关 17 项中包含 2 项真实模型集成测试，覆盖用户隔离、原始交互、消息幂等、
+记忆系统与后续 Runtime、自动策略、评估、上下文和可靠性增量完成后，当前全工程共 174 项测试。记忆相关测试包含 2 项真实模型集成测试，覆盖用户隔离、原始交互、消息幂等、
 版本冲突、事务回滚、重启持久化、遗忘、索引重试、模型集合切换和超长输入拒绝。
 普通 Qdrant 测试使用明确标注的测试编码器，只验证索引及过滤规则；真实集成测试另行验证 BGE 的语义检索。
-规划与基础 Harness 已另行实现，阅读入口见 ../planning_system/README.md；RAG 已独立实现，上下文预算已接入，自动记忆策略与跨进程恢复仍待补齐。
+规划与基础 Harness、RAG、上下文、评估和跨进程 Runtime 已另行实现。
+自动策略只负责记忆边界；副作用恢复和任务检查点见 ../runtime/README.md。

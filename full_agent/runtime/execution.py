@@ -46,12 +46,20 @@ class _ScopedTools:
             return ToolResult(call.call_id, False, error="当前步骤未授权此工具", error_code="STEP_TOOL_NOT_ALLOWED")
         return self.tools.execute(call, context)
 
+    def find_spec(self, name):
+        return self.tools.find_spec(name) if name in self.names else None
+
 
 class ModelStepExecutor:
     def __init__(self, model, tools, *, context_provider=None):
         self.model, self.tools = model, tools
         # 宿主可绑定当前用户的记忆/RAG 适配器；本模块不自动检索或变更身份。
         self.context_provider = context_provider
+        self.memory_context_provider = None
+
+    def set_memory_context_provider(self, provider) -> None:
+        """独立槽位避免覆盖宿主已有的 RAG/其他上下文 provider。"""
+        self.memory_context_provider = provider
 
     def capabilities(self):
         return [spec.name for spec in self.tools.list_specs()]
@@ -61,6 +69,14 @@ class ModelStepExecutor:
         scoped = _ScopedTools(self.tools, [spec.name for spec in specs])
         extras = [ContextItem('previous:'+key,'history',asdict(value),SourceRef(value.artifact_id,'step_result'),
             priority=4,relevance=0.5) for key,value in results.items() if key not in step.depends_on]
+        if self.memory_context_provider is not None:
+            provider = self.memory_context_provider
+            if hasattr(provider, "recall_for_execution"):
+                extras.extend(provider.recall_for_execution(
+                    context, task, step, feedback=feedback
+                ))
+            else:
+                extras.extend(provider(context, task, step))
         if self.context_provider is not None:
             extras.extend(self.context_provider(context,task,step))
         history = [{"role": "user", "content": json.dumps({

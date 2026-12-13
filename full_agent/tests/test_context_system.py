@@ -99,6 +99,24 @@ class ContextTest(unittest.TestCase):
         self.assertFalse(result.content['results'][0]['success'])
         self.assertEqual(result.content['results'][0]['error_code'],'DENIED')
 
+    def test_compressed_summary_keeps_source_digest_and_original_can_be_retrieved(self):
+        history = ([{'role':'user','content':'task'}]
+                   + tool_group('old',{'success':True,'data':'a'*7000})
+                   + tool_group('current',{'success':True,'data':'small'}))
+        snap = self.context.build(request(history_items(history),limit=2500))
+        summary_id = 'tool-group-1:summary'
+        self.assertIn('tool-group-1', snap.compressed_ids)
+        summary = json.loads(next(
+            value['content'] for value in snap.request['input']
+            if '"retrieval_key":"tool-group-1:summary"' in value['content']
+        ))['content']
+        self.assertEqual(summary['evidence']['original_item_id'], 'tool-group-1')
+        self.assertEqual(summary['evidence']['source_id'], 'old')
+        self.assertEqual(len(summary['evidence']['original_sha256']), 64)
+        archived = self.context.resolve_compressed(summary_id)
+        self.assertEqual(archived['original'].content, history[1:4])
+        self.assertEqual(archived['original_sha256'], summary['evidence']['original_sha256'])
+
     def test_current_oversized_tool_output_fails_instead_of_truncating(self):
         history = [{'role':'user','content':'task'}]+tool_group('new',{'data':'x'*6000})
         with self.assertRaises(ContextOverflow):
@@ -266,6 +284,24 @@ class ContextRuntimeTest(unittest.TestCase):
         with self.assertRaises(ContextOverflow):
             control.respond(Model(),{'instructions':'rules','input':[{'role':'user','content':'x'*2000}]})
         self.assertEqual(control.state.model_call_count,0)
+
+    def test_actual_usage_is_recorded_and_calibrates_future_safety_margin(self):
+        class Model:
+            model = 'example-model'
+            def respond(self, _):
+                return ModelResponse('completed', text='answer', usage={'input_tokens': 6000})
+        control = self.control(ContextConfig(8000,700,100))
+        raw = {'instructions':'rules','input':[{'role':'user','content':'task'}]}
+        control.respond(Model(), raw)
+        first = next(item for item in control.state.history if item.get('type') == 'context_snapshot')
+        observed = control.context_service.inspect(first['snapshot_id'])
+        self.assertEqual(observed.actual_input_tokens, 6000)
+        self.assertGreater(observed.usage_error_ratio, 0)
+        self.assertIn('usage_observed', observed.checks)
+        control.respond(Model(), raw)
+        second = [item for item in control.state.history if item.get('type') == 'context_snapshot'][-1]
+        calibrated = control.context_service.inspect(second['snapshot_id'])
+        self.assertIn('usage_calibrated_margin', calibrated.checks)
 
     def test_agent_exhausted_context_is_distinct_from_success_or_generic_failure(self):
         from full_agent.tests.test_runtime import state_for, registry_for, FunctionExecutor

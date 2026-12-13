@@ -20,12 +20,16 @@ from ..planning_system.models import StepAction, StepResult, StepStatus, Verific
 from ..planning_system.service import PlanningService, VerificationService
 from ..planning_system.validation import dependent_closure
 from .checkpoints import InMemoryCheckpointStore
-from .control import BudgetExceeded, RunControl
+from .control import BudgetExceeded, RunCancelled, RunControl
 from .execution import StepExecutionService
+from .leases import LeaseGuard, NullLeaseGuard
 from .models import AgentState, RunLimits, RunStatus, StepAttempt
 
 logger = logging.getLogger(__name__)
-TERMINAL = {RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.EXHAUSTED, RunStatus.WAITING_USER}
+TERMINAL = {
+    RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.EXHAUSTED,
+    RunStatus.WAITING_USER, RunStatus.CANCELLED,
+}
 
 
 class CheckpointStore(Protocol):
@@ -43,17 +47,22 @@ class AgentServices:
     verification: VerificationService
     checkpoints: CheckpointStore = field(default_factory=InMemoryCheckpointStore)
     memory: MemoryService | None = None
+    memory_policy: object | None = None
     events: EventSink | None = None
     context: ContextService = field(default_factory=create_context_service)
     context_config: ContextConfig = field(default_factory=ContextConfig)
+    lease_ttl_seconds: float = 60
 
 
 class Agent:
     def __init__(self, services: AgentServices, limits: RunLimits | None = None):
         self.services = services
         self.limits = limits or RunLimits()
+        if type(services.lease_ttl_seconds) not in (int, float) or services.lease_ttl_seconds <= 0:
+            raise ValueError("执行租约 TTL 必须为正数")
 
-    def _save(self, state):
+    def _save(self, state, guard):
+        guard.ensure()
         if state.plan is not None and state.plan_history:
             state.plan_history[-1] = deepcopy(state.plan)
         if self.services.memory is not None:
@@ -65,7 +74,11 @@ class Agent:
                 "stop_reason": state.stop_reason,
             }
             self.services.memory.save_working(state.context.user_id, working)
-        self.services.checkpoints.save(state)
+        if guard.owner_id is not None and hasattr(self.services.checkpoints, "save_checked"):
+            self.services.checkpoints.save_checked(state, guard.owner_id)
+        else:
+            self.services.checkpoints.save(state)
+        guard.ensure()
 
     def _transition(self, state, status, control):
         control.check()
@@ -73,7 +86,6 @@ class Agent:
         state.transitions.append(status.value)
         control.record({"type": "agent_phase", "phase": status.value,
                         "plan_revision": state.plan.revision if state.plan else None})
-        self._save(state)
         emitted = control.emit("agent.phase", {
             "phase": status.value,
             "plan_revision": state.plan.revision if state.plan else None,
@@ -88,7 +100,6 @@ class Agent:
             state.final_answer = None
         try:
             control.record({"type": "agent_stopped", "status": status.value, "reason": reason})
-            self._save(state)
         except Exception:
             state.status, state.stop_reason, state.final_answer = RunStatus.FAILED, "state_persistence_failed", None
         control.emit("agent.finished", {
@@ -122,7 +133,6 @@ class Agent:
             "step_ids": [step.step_id for step in revised.steps],
             "invalidated_step_ids": list(invalidated),
         })
-        self._save(state)
 
     def _invalidate(self, state, ids):
         affected = dependent_closure(state.plan, set(ids))
@@ -165,52 +175,144 @@ class Agent:
         return report
 
     @staticmethod
-    def _remember_failure(failures, report, result=None):
+    def _remember_failure(state, report, result=None):
         # 不包含调用ID、耗时、计划版本等每次都会变化的字段，识别无进展的相同失败。
         data = {"scope": report.scope, "step_id": report.step_id,
                 "checks": [(c.check_id, c.status.value, c.detail) for c in report.checks if c.status != VerificationStatus.PASSED],
                 "content": result.content if result else None}
         key = hashlib.sha256(json.dumps(data, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
-        failures[key] = failures.get(key, 0) + 1
-        return failures[key]
+        state.failure_counts[key] = state.failure_counts.get(key, 0) + 1
+        return state.failure_counts[key]
+
+    def _acquire_guard(self, run_id: str):
+        store = self.services.checkpoints
+        if all(hasattr(store, name) for name in ("acquire_lease", "renew_lease", "release_lease")):
+            return LeaseGuard(store, run_id, self.services.lease_ttl_seconds)
+        return NullLeaseGuard()
+
+    def _cancel_check(self, run_id: str):
+        store = self.services.checkpoints
+        if hasattr(store, "is_cancel_requested"):
+            return lambda: (
+                (store.cancel_reason(run_id) if hasattr(store, "cancel_reason") else "cancel_requested")
+                if store.is_cancel_requested(run_id) else None
+            )
+        return None
 
     def run(self, state: AgentState) -> AgentState:
-        """只启动全新任务；终态重复调用不重放。进程内快照用于检查，不声称支持恢复。"""
+        """启动一个干净任务；同一终态重复调用不会重放。"""
         if state.status in TERMINAL:
             return state
-        if (state.status != RunStatus.CREATED or state.plan is not None or state.results or state.attempts
+        guard = self._acquire_guard(state.context.run_id)
+        try:
+            return self._run(state, new_run=True, guard=guard)
+        finally:
+            guard.close()
+
+    def resume(self, run_id: str) -> AgentState:
+        """从持久化检查点恢复；非幂等副作用结果不明时安全失败。"""
+        guard = self._acquire_guard(run_id)
+        try:
+            state = self.services.checkpoints.load(run_id)
+            if state.status in TERMINAL:
+                return state
+            return self._run(state, new_run=False, guard=guard)
+        finally:
+            guard.close()
+
+    def cancel(self, run_id: str, reason: str = "cancel_requested") -> None:
+        """协作式取消；运行中的控制器在下一次操作边界停止。"""
+        if not isinstance(reason, str) or not reason.strip() or len(reason) > 200:
+            raise ValueError("取消原因必须是 1～200 字符")
+        store = self.services.checkpoints
+        if hasattr(store, "request_cancel"):
+            store.request_cancel(run_id, reason)
+            return
+        state = store.load(run_id)
+        if state.status not in TERMINAL:
+            state.cancel_requested, state.cancel_reason = True, reason
+            store.save(state)
+
+    @staticmethod
+    def _validate_recovery_state(state: AgentState) -> None:
+        if not state.context.run_id or not state.context.user_id or not state.context.session_id:
+            raise ValueError("恢复状态缺少可信执行上下文")
+        if state.plan is not None and not state.plan.steps:
+            raise ValueError("恢复状态包含空计划")
+        if state.plan is not None:
+            step_ids = {step.step_id for step in state.plan.steps}
+            if len(step_ids) != len(state.plan.steps):
+                raise ValueError("恢复计划包含重复步骤")
+            for step in state.plan.steps:
+                if not set(step.depends_on) <= step_ids:
+                    raise ValueError("恢复计划依赖不存在")
+                if step.status == StepStatus.COMPLETED and step.step_id not in state.results:
+                    raise ValueError("恢复状态缺少已完成步骤的验收产物")
+        if state.plan_history and state.plan is not None:
+            latest = state.plan_history[-1]
+            if latest.revision != state.plan.revision or latest.goal != state.plan.goal:
+                raise ValueError("恢复状态中的当前计划与历史末项不一致")
+
+    @staticmethod
+    def _normalize_recovery_state(state: AgentState) -> None:
+        """回到最近安全操作边界；已完成与已验证结果保持不变。"""
+        for step in state.plan.steps if state.plan else []:
+            if step.status in (StepStatus.RUNNING, StepStatus.AWAITING_VERIFICATION):
+                step.status = StepStatus.PENDING
+        state.status = RunStatus.RUNNING if state.plan else RunStatus.PLANNING
+
+    def _run(self, state: AgentState, *, new_run: bool, guard) -> AgentState:
+        if state.status in TERMINAL:
+            return state
+        if new_run and (state.status != RunStatus.CREATED or state.plan is not None or state.results or state.attempts
                 or state.history or state.executed_calls or state.plan_history or state.round_count
                 or state.model_call_count or state.tool_call_count or state.replan_count or state.fix_count
                 or state.artifacts or state.task_reports or state.transitions
                 or state.final_answer is not None or state.stop_reason is not None):
-            raise ValueError("当前入口只接受干净的新任务状态，不支持从中间状态自动重放")
+            raise ValueError("run() 只接受干净的新任务状态；恢复请使用 resume()")
+        if not new_run:
+            self._validate_recovery_state(state)
         control = RunControl(state, self.limits, self.services.memory,
             context_service=self.services.context, context_config=self.services.context_config,
-            events=self.services.events)
-        control.emit("agent.started", {
+            events=self.services.events, persist=lambda: self._save(state, guard),
+            lease_check=guard.ensure, cancel_check=self._cancel_check(state.context.run_id))
+        if (self.services.memory_policy is not None
+                and hasattr(self.services.execution, "set_memory_context_provider")):
+            self.services.execution.set_memory_context_provider(self.services.memory_policy)
+        control.emit("agent.resumed" if not new_run else "agent.started", {
             "goal": state.task.goal,
             "acceptance_checks": list(state.task.acceptance_checks),
             "limits": asdict(self.limits),
         }, span_id=control.root_span_id)
-        fixes, feedbacks, failures = set(), {}, {}
         try:
             if self.services.memory is not None:
                 ctx = state.context
                 self.services.memory.open_session(ctx.user_id, ctx.session_id)
                 self.services.memory.start_run(ctx.user_id, ctx.session_id, ctx.run_id)
+            if not new_run and state.in_flight_tool is not None:
+                if not state.in_flight_tool.get("idempotent", False):
+                    return self._finish(state, RunStatus.FAILED, "side_effect_uncertain", control)
+                cutoff = {"type": "agent_recovery", "reason": "retry_idempotent_in_flight_tool",
+                          "tool": state.in_flight_tool}
+                control.record(cutoff)
+                state.in_flight_tool = None
+                self._save(state, guard)
+            if not new_run:
+                self._normalize_recovery_state(state)
             definitions = self.services.verification.list_definitions()
             available = {c.check_id for c in definitions if c.scope in ("task", "both")}
             if not set(state.task.acceptance_checks) <= available:
                 raise InvalidPlan("任务必须使用已注册的整体验收规则")
-            self._transition(state, RunStatus.PLANNING, control)
-            state.plan = self.services.planning.create_plan(
-                state.task, self.services.execution.capabilities(), definitions, control=control)
-            state.plan_history.append(deepcopy(state.plan))
-            control.record({"type": "agent_plan", "plan": asdict(state.plan)})
-            control.emit("plan.created", {
-                "revision": state.plan.revision,
-                "step_ids": [step.step_id for step in state.plan.steps],
-            })
+            if state.plan is None:
+                self._transition(state, RunStatus.PLANNING, control)
+                state.plan = self.services.planning.create_plan(
+                    state.task, self.services.execution.capabilities(), definitions, control=control)
+                state.plan_history.append(deepcopy(state.plan))
+                control.record({"type": "agent_plan", "plan": asdict(state.plan)})
+                control.emit("plan.created", {
+                    "revision": state.plan.revision,
+                    "step_ids": [step.step_id for step in state.plan.steps],
+                })
             while True:
                 control.check()
                 step = self.services.planning.next_step(state.plan)
@@ -226,10 +328,10 @@ class Agent:
                             return self._finish(state, RunStatus.FAILED, "verification_unavailable", control)
                         if not report.passed:
                             stale.append(completed.step_id)
-                            feedbacks[completed.step_id] = report
+                            state.feedbacks[completed.step_id] = report
                     if stale:
                         self._invalidate(state, stale)
-                        fixes.update(stale)
+                        state.fixes.update(stale)
                         continue
                     control.step_id = None
                     control.attempt_id = None
@@ -254,19 +356,19 @@ class Agent:
                         leaves = {s.step_id for s in state.plan.steps} - {d for s in state.plan.steps for d in s.depends_on}
                         state.final_answer = "\n\n".join(state.results[s.step_id].content for s in state.plan.steps if s.step_id in leaves)
                         return self._finish(state, RunStatus.COMPLETED, "all_checks_passed", control)
-                    if self._remember_failure(failures, report) >= self.limits.max_same_failure:
+                    if self._remember_failure(state, report) >= self.limits.max_same_failure:
                         raise BudgetExceeded("repeated_failure")
                     affected = {key for c in report.checks if c.status != VerificationStatus.PASSED for key in c.affected_step_ids}
                     if affected:
                         self._invalidate(state, affected)
-                        fixes.update(affected)
-                        feedbacks.update({key: report for key in affected})
+                        state.fixes.update(affected)
+                        state.feedbacks.update({key: report for key in affected})
                     else:
                         self._replan(state, control, {"reason": "task_verification_failed", "report": asdict(report)})
-                        fixes.clear()
-                        feedbacks.clear()
+                        state.fixes.clear()
+                        state.feedbacks.clear()
                     continue
-                phase = "fix" if step.step_id in fixes else "build"
+                phase = "fix" if step.step_id in state.fixes else "build"
                 control.charge("round_count", "max_rounds")
                 if phase == "fix":
                     control.charge("fix_count", "max_fixes")
@@ -285,7 +387,7 @@ class Agent:
                             if phase == "fix" else None)
                 result = self.services.execution.execute(
                     state.task, deepcopy(state.plan), deepcopy(step), deepcopy(state.results), phase=phase,
-                    feedback=deepcopy(feedbacks.get(step.step_id)), previous_attempt=deepcopy(previous),
+                    feedback=deepcopy(state.feedbacks.get(step.step_id)), previous_attempt=deepcopy(previous),
                     context=state.context, control=control)
                 control.check()
                 if (not isinstance(result, StepResult) or not isinstance(result.action, StepAction)
@@ -311,8 +413,8 @@ class Agent:
                         "action": result.action.value, "artifact_id": result.artifact_id,
                     })
                     self._replan(state, control, {"reason": result.reason, "step_id": step.step_id}, result.invalidated_step_ids)
-                    fixes.clear()
-                    feedbacks.clear()
+                    state.fixes.clear()
+                    state.feedbacks.clear()
                     continue
                 step.status = StepStatus.AWAITING_VERIFICATION
                 self._transition(state, RunStatus.VERIFYING, control)
@@ -332,22 +434,47 @@ class Agent:
                 if report.passed:
                     step.status, step.results = StepStatus.COMPLETED, deepcopy(result.evidence)
                     state.results[step.step_id] = deepcopy(result)
-                    fixes.discard(step.step_id)
-                    feedbacks.pop(step.step_id, None)
+                    state.fixes.discard(step.step_id)
+                    state.feedbacks.pop(step.step_id, None)
+                    if self.services.memory_policy is not None:
+                        try:
+                            memory_report = self.services.memory_policy.after_verified_step(
+                                state.context, state.task, step, result, report
+                            )
+                            control.record({
+                                "type": "memory_post_step",
+                                "step_id": step.step_id,
+                                "remembered": [record.memory_id for record in memory_report.remembered],
+                                "skipped": list(memory_report.skipped),
+                                "conflicts": list(memory_report.conflicts),
+                            })
+                            control.emit("memory.post_step", {
+                                "step_id": step.step_id,
+                                "remembered_count": len(memory_report.remembered),
+                                "conflict_count": len(memory_report.conflicts),
+                            })
+                        except Exception as error:
+                            # 记忆后处理失败不能伪造业务验收，也不能回滚已验证产物。
+                            control.emit("memory.post_step_failed", {
+                                "step_id": step.step_id,
+                                "error_type": type(error).__name__,
+                            })
                 else:
                     step.status = StepStatus.FAILED
-                    if self._remember_failure(failures, report, result) >= self.limits.max_same_failure:
+                    if self._remember_failure(state, report, result) >= self.limits.max_same_failure:
                         raise BudgetExceeded("repeated_failure")
                     affected = {step.step_id} | {key for c in report.checks
                         if c.status != VerificationStatus.PASSED for key in c.affected_step_ids}
                     self._invalidate(state, affected)
-                    fixes.update(affected)
-                    feedbacks.update({key: report for key in affected})
-                self._save(state)
+                    state.fixes.update(affected)
+                    state.feedbacks.update({key: report for key in affected})
+                self._save(state, guard)
         except ContextOverflow:
             return self._finish(state, RunStatus.EXHAUSTED, "context_budget", control)
         except BudgetExceeded as error:
             return self._finish(state, RunStatus.EXHAUSTED, str(error), control)
+        except RunCancelled as error:
+            return self._finish(state, RunStatus.CANCELLED, str(error), control)
         except PlanningError as error:
             return self._finish(state, RunStatus.FAILED, str(error), control)
         except Exception:

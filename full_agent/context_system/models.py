@@ -21,6 +21,17 @@ class ContextItem:
     active: bool = False
     valid: bool = True
     superseded_by: str | None = None
+    source_version: str | None = None
+
+    @property
+    def content_sha256(self) -> str:
+        import hashlib
+        import json
+        encoded = json.dumps(
+            self.content, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -68,3 +79,5 @@ class ContextSnapshot:
     category_tokens: dict[str, int] = field(default_factory=dict)
     summary_sources: dict[str, list[str]] = field(default_factory=dict)
     checks: list[str] = field(default_factory=list)
+    actual_input_tokens: int | None = None
+    usage_error_ratio: float | None = None

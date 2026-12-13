@@ -39,6 +39,11 @@ Tool System 是 Agent 中负责**管理工具和执行工具调用**的独立模
 
 权限检查有两个位置：`list_specs()` 过滤模型可见的工具，`execute()` 在调用函数前再次检查。即使模型构造了未展示工具的调用，也不能绕过执行检查。当前策略作用于执行器实例，尚未按用户授权；文件工具自身另外检查工作目录和受保护路径。
 
+对已经通过权限检查的敏感工具，还可以在执行器上注入 `ToolApproval`。
+批准发生在参数校验和 Policy 检查之后、handler 调用之前；`write`/`destructive` 默认需要批准。
+拒绝结果使用 `APPROVAL_DENIED` 返回给 Runtime，可以进入模型上下文和审计事件，业务函数不会执行。
+批准器可以结合可信 ExecutionContext、工具定义和已校验参数做决定；它本身不负责登录认证。
+
 ### 2. 参数校验：把模型输出当作外部输入
 
 工具参数采用 **JSON Schema** 定义契约。注册时检查 Schema 是否有效、参数是否与 Python 函数签名一致；执行时先解析原始 JSON，再检查字段、必填项、类型和取值范围。
@@ -77,7 +82,8 @@ Tool System 是 Agent 中负责**管理工具和执行工具调用**的独立模
 
 `adapters.py` 将 Responses API 格式转换为内部的 `ToolSpec`、`ToolCall` 和 `ToolResult`。模型接口的字段处理集中在适配层，业务函数无需依赖 OpenAI SDK；以后接入其他协议时，可以另写适配器复用内部执行流程。
 
-`call_id` 从调用请求原样保留到返回项，用于关联结果与原始调用。它只是关联标识，当前不用于去重；同一个调用被重复提交，仍可能再次执行。
+`call_id` 从调用请求原样保留到返回项，用于关联结果与原始调用。
+ToolExecutor 本身不去重；Runtime 使用持久化 `executed_calls` 保证同一 run 内相同 call_id 不重复执行。
 
 ### 8. 可观测性：能追踪执行，也避免日志影响业务
 
@@ -117,6 +123,7 @@ HTTP 连接使用超时和读取预算，正文读取另检查时间预算；系
 | `RegisteredTool` | `registry.py` | 将一个 `ToolSpec` 和一个 handler 绑定成完整的已注册工具。 |
 | `ToolRegistry` | `registry.py` | 工具仓库：注册时检查定义和重名，运行时按名称查找 `RegisteredTool`。 |
 | `ToolPolicy` | `policy.py` | 权限策略：通过工具名允许列表和权限类别，控制工具是否可见、是否允许执行。 |
+| `ToolApproval` | `approval.py` | 对 write/destructive 等已授权敏感动作做执行前批准。 |
 | `ToolExecutor` | `executor.py` | 对外主入口：持有 Registry 和 Policy，组织一次工具调用的完整过程。 |
 | `ToolService` | `service.py` | 接口约定：声明注册、列出说明和执行三项能力，供调用方及未来替代实现遵循。它本身不执行工具。 |
 | `Workspace` | `builtin/workspace.py` | 保存可信工作目录，供文件路径和命令初始目录检查共用。 |
@@ -195,6 +202,20 @@ executor = create_executor(
 )
 # 这时仍不允许 shell；启用 shell 需另外授权 destructive 类别。
 ```
+
+敏感动作需要显式批准时：
+
+```python
+from full_agent.tool_system.approval import ApprovalDecision, CallbackApproval
+
+approval = CallbackApproval(lambda request: ApprovalDecision(
+    request.spec.permission != "destructive",
+    "本任务只允许写入，禁止 Shell",
+))
+executor = ToolExecutor(registry=registry, policy=policy, approval=approval)
+```
+
+批准回调应快速、确定并遵守自己的超时；同步 Executor 仍不能强制中断任意 Python handler。
 
 根目录 `config.json` 可在已有模型配置旁增加以下可选字段；`workspace` 相对于配置文件所在目录，目录需预先存在。此处为示例，程序不会改写本地真实配置：
 

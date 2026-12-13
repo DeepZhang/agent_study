@@ -4,6 +4,7 @@ from copy import deepcopy
 from dataclasses import asdict
 import json
 from time import monotonic, perf_counter
+from typing import Callable
 
 from ..planning_system.errors import InvalidModelOutput
 from ..planning_system.models import ExecutedTool
@@ -19,11 +20,21 @@ class BudgetExceeded(Exception):
     pass
 
 
+class RunCancelled(Exception):
+    pass
+
+
 class RunControl:
     def __init__(self, state, limits, memory=None, *, clock=monotonic, context_service=None,
-                 context_config=None, events: EventSink | None = None):
+                 context_config=None, events: EventSink | None = None,
+                 persist: Callable[[], None] | None = None,
+                 lease_check: Callable[[], None] | None = None,
+                 cancel_check: Callable[[], str | None] | None = None):
         self.state, self.limits, self.memory, self.clock = state, limits, memory, clock
         self.events = events
+        self.persist = persist
+        self.lease_check = lease_check
+        self.cancel_check = cancel_check
         self.root_span_id = new_span_id()
         self.started_at = clock()
         self.step_id: str | None = None
@@ -33,6 +44,11 @@ class RunControl:
         self.context_config = context_config if context_config is not None else ContextConfig()
 
     def check(self) -> None:
+        if self.lease_check is not None:
+            self.lease_check()
+        requested_reason = self.cancel_check() if self.cancel_check is not None else None
+        if self.state.cancel_requested or requested_reason is not None:
+            raise RunCancelled(self.state.cancel_reason or requested_reason or "cancel_requested")
         if self.clock() >= self.deadline:
             raise BudgetExceeded("max_seconds")
 
@@ -47,6 +63,12 @@ class RunControl:
         if self.memory is not None:
             ctx = self.state.context
             self.memory.append_message(ctx.user_id, ctx.session_id, item, run_id=ctx.run_id)
+        self.checkpoint()
+
+    def checkpoint(self) -> None:
+        """把当前已提交状态写入持久层；失败会阻止继续副作用。"""
+        if self.persist is not None:
+            self.persist()
 
     def emit(self, name: str, payload: dict, *, span_id: str | None = None,
              parent_span_id: str | None = None) -> bool:
@@ -141,6 +163,10 @@ class RunControl:
             }, span_id=span_id, parent_span_id=snapshot.snapshot_id)
             raise
         usage = response.usage if isinstance(getattr(response, "usage", None), dict) else {}
+        if usage:
+            self.record({"type": "model_usage", "phase": phase, "usage": deepcopy(usage)})
+            if hasattr(self.context_service, "observe_usage"):
+                self.context_service.observe_usage(snapshot.snapshot_id, usage)
         self.emit("model.completed", {
             "model": model_name,
             "phase": phase,
@@ -176,10 +202,25 @@ class RunControl:
             if (previous.name, previous.arguments) != (call.name, call.arguments):
                 raise InvalidModelOutput("同一 call_id 被用于不同的工具调用")
             return deepcopy(previous.result)
+        spec = tools.find_spec(call.name) if hasattr(tools, "find_spec") else None
         self.charge("tool_call_count", "max_tool_calls")
-        result = tools.execute(call, context)
-        # 先保留已执行证据，后续记录失败时也不能重新调用带副作用的工具。
-        self.state.executed_calls[call.call_id] = ExecutedTool(call.name, call.arguments, deepcopy(result))
-        self.record({"type": "executed_tool", **asdict(self.state.executed_calls[call.call_id])})
+        self.state.in_flight_tool = {
+            "call_id": call.call_id,
+            "name": call.name,
+            "arguments": call.arguments,
+            "permission": spec.permission if spec else "unknown",
+            "idempotent": spec.idempotent if spec else False,
+        }
+        self.checkpoint()
+        try:
+            result = tools.execute(call, context)
+            # 先保留已执行证据，后续记录失败时也不能重新调用带副作用的工具。
+            self.state.executed_calls[call.call_id] = ExecutedTool(call.name, call.arguments, deepcopy(result))
+            self.state.in_flight_tool = None
+            self.record({"type": "executed_tool", **asdict(self.state.executed_calls[call.call_id])})
+        except Exception:
+            self.state.in_flight_tool = None
+            self.checkpoint()
+            raise
         self.check()
         return result

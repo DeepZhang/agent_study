@@ -27,7 +27,8 @@ Verify：检查真实产物与证据
 这是本版落实 Harness 思想的重点：让状态转换、验收门槛和执行限制由代码控制。
 
 当前采用一个 Agent、一个模型、串行执行。依赖图用于确定先后关系，不代表已经支持并发。
-模型适配、工具执行和 SQLite 交互记录已经连接；RAG 已可通过只读适配工具接入现有执行器；上下文预算已接入，自动长期记忆召回和跨进程恢复仍待实现。
+模型适配、工具执行和 SQLite 交互记录已经连接；RAG 可通过只读适配工具接入；
+上下文预算、自动记忆边界、SQLite 跨进程恢复、租约与协作取消均已接入。
 
 ## 二、实现思路：架构上的技术要点
 
@@ -140,14 +141,17 @@ Fix 输入包含原始任务、失败报告、上次候选产物和仍然有效�
 
 注入 MemoryService 后，Runtime 创建 session/run，保存请求、模型原生输出、工具结果、计划、
 候选产物和报告，并把阶段及已完成步骤写入工作记忆的 runtime.progress。
-本版不自动写入长期记忆，也不自动召回长期偏好。
+AgentServices 可注入 `AutomaticMemory`：步骤前按可信 user/run 召回，
+验证通过后只处理调用方明确提取的候选；失败步骤不写长期事实。
 
 `AgentState` 保存计划历史、有效结果、全部尝试、计数及调用记录。
-默认 `InMemoryCheckpointStore` 是进程内快照；run() 只启动干净的新任务，终态重复调用不会重放。
-它不支持中间状态自动恢复，也不把 SQLite 工作记忆当作恢复检查点。
+默认 `InMemoryCheckpointStore` 只适合单进程演示。
+`SQLiteCheckpointStore` 保存版本化 AgentState、执行租约和取消请求；`run()` 只启动干净新任务，
+`resume()` 从检查点恢复，已完成步骤不重跑。工具执行前的 in-flight 意图与返回后的 executed_calls 分时落盘；
+非幂等工具结果未知时以 side_effect_uncertain 失败，不自动重放。
 
-模型输入目前按阶段直接组装，有 1 MiB 请求载荷上限；尚无 token 预算、检索和自动压缩，
-不能称为完整上下文系统。下一步可由 ContextService 接管输入组装。
+模型输入统一经过 ContextService：带 token 预算、阶段取舍、旧工具摘要、来源快照和实际 usage 校准；
+自动记忆通过 provider 接入，RAG 继续作为显式工具。超预算不会静默截断任务或验收规则。
 
 ## 三、各个类分别负责什么
 
@@ -162,12 +166,14 @@ Fix 输入包含原始任务、失败报告、上次候选产物和仍然有效�
 | factory.py | 根据 ModelClient 创建规划服务 | create_planning_service |
 | verification.py / VerificationRegistry | 注册可信函数，执行独立验收 | register、verify_step、verify_task |
 | checks.py / ToolValueCheck | 核对真实工具结果、参数及产物文本 | 作为规则处理函数注册 |
-| runtime/agent.py / Agent | 唯一外层阶段循环 | run |
+| runtime/agent.py / Agent | 唯一外层阶段循环及安全恢复 | run、resume、cancel |
 | runtime/agent.py / AgentServices | 由入口注入规划、执行、验证、存储 | 构造参数 |
 | runtime/execution.py / ModelStepExecutor | 一个步骤的模型/工具交互 | capabilities、execute |
 | runtime/control.py / RunControl | 共享预算、模型请求、工具去重和记录 | respond、execute_tool、check |
 | runtime/models.py / AgentState、RunLimits | 状态、历史和停止边界 | 状态数据 |
 | runtime/checkpoints.py / InMemoryCheckpointStore | 保存隔离副本供检查进度 | save、load |
+| runtime/sqlite_store.py / SQLiteCheckpointStore | 版本化检查点、租约和取消请求 | save、load、lease、cancel |
+| runtime/tasks.py / BackgroundTaskService | 后台提交、查询、取消和恢复 | submit、status、cancel、resume |
 | llm/responses.py / ResponsesModelClient | 连接真实 Responses API | respond |
 
 `service.py` 定义规划与验证协议；`runtime/execution.py` 定义步骤执行协议。
@@ -257,7 +263,7 @@ API 密钥只用于创建 SDK 客户端，不写入请求体、状态或日志�
 RUN_LOCAL_EMBEDDING_TESTS=1 .venv/bin/python -m unittest discover -s full_agent/tests -v
 ```
 
-本次新增 34 项规划与 Runtime 测试，规划实现时全工程共 91 项；加入 RAG 与上下文系统后全工程共 148 项，后续 Observability 增加 9 项后共 157 项。
+加入 Runtime 持久化、自动记忆、评估、上下文压缩校准和可靠性增量后，当前全工程共 174 项测试。
 覆盖依赖检查、重规划与结果失效、步骤/全局修复、最终复查、旧报告拒绝、工具权限、预算、
-重复失败、保存失败不重放、SQLite 记录及真实 SDK 的本地模拟 HTTP 序列化。
+重复失败、保存失败不重放、SQLite 恢复、失效租约、非幂等副作用、协作取消及真实 SDK 的本地模拟 HTTP 序列化。
 本次没有调用真实付费生成模型；真实模型模式保留为显式入口。
