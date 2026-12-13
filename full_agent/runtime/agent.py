@@ -268,7 +268,8 @@ class Agent:
                 or state.history or state.executed_calls or state.plan_history or state.round_count
                 or state.model_call_count or state.tool_call_count or state.replan_count or state.fix_count
                 or state.artifacts or state.task_reports or state.transitions
-                or state.final_answer is not None or state.stop_reason is not None):
+                or state.final_answer is not None or state.stop_reason is not None
+                or state.skill_bindings):
             raise ValueError("run() 只接受干净的新任务状态；恢复请使用 resume()")
         if not new_run:
             self._validate_recovery_state(state)

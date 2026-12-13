@@ -15,11 +15,12 @@ def main() -> None:
         print("根目录配置检查通过（model、base_url、key），未发送 API 请求。")
         return
 
-    print("full_agent：工具、记忆、规划、RAG、上下文、Runtime、评估与 Observability 已实现。")
+    print("full_agent：工具、记忆、技能、规划、RAG、上下文、Runtime、评估与 Observability 已实现。")
     print("工具系统离线演示：python3 -m full_agent.tool_system")
     print("记忆系统离线演示：python3 -m full_agent.memory_system")
     print("规划与四阶段闭环演示：python3 -m full_agent.planning_system")
     print("RAG 文档检索演示：python3 -m full_agent.rag_system")
+    print("Skill 发现、绑定与校验演示：python3 -m full_agent.skill_system")
     print("上下文取舍演示：python3 -m full_agent.context_system")
     print("Observability 事件演示：python3 -m full_agent.observability")
     print("固定场景评估测试：python3 -m unittest full_agent.tests.test_evaluation_system")
@@ -30,6 +31,7 @@ def main() -> None:
         ("context_system", "已实现：整组筛选、预算、可追溯摘要、usage 校准与快照"),
         ("memory_system", "已完成：SQLite 记忆、本地语义召回与受限自动记忆策略"),
         ("rag_system", "已实现：结构化切分、版本发布、混合检索、可追溯证据与只读工具"),
+        ("skill_system", "已实现：清单解析、版本注册、规则选择、工具收窄与输出校验"),
         ("planning_system", "已实现：计划校验、依赖调度、重规划与独立验收"),
         ("runtime", "已实现：四阶段循环、SQLite 恢复、租约、副作用保护、取消与后台任务"),
         ("evaluation_system", "已实现：固定场景断言、资源指标与基线回归"),

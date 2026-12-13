@@ -266,7 +266,7 @@ python3 -m unittest discover -s full_agent/tests -v
 RUN_LOCAL_EMBEDDING_TESTS=1 .venv/bin/python -m unittest discover -s full_agent/tests -v
 ```
 
-记忆系统与后续 Runtime、自动策略、评估、上下文和可靠性增量完成后，当前全工程共 174 项测试。记忆相关测试包含 2 项真实模型集成测试，覆盖用户隔离、原始交互、消息幂等、
+记忆系统与后续 Runtime、自动策略、Skill、评估、上下文和可靠性增量完成后，当前全工程共 189 项测试。记忆相关测试包含 2 项真实模型集成测试，覆盖用户隔离、原始交互、消息幂等、
 版本冲突、事务回滚、重启持久化、遗忘、索引重试、模型集合切换和超长输入拒绝。
 普通 Qdrant 测试使用明确标注的测试编码器，只验证索引及过滤规则；真实集成测试另行验证 BGE 的语义检索。
 规划与基础 Harness、RAG、上下文、评估和跨进程 Runtime 已另行实现。

@@ -1,6 +1,6 @@
 # 模块化 Agent 学习工程
 
-当前已实现工具、记忆、规划、RAG、上下文与 Observability 系统，连通 Plan/Build/Verify/Fix 基础 Runtime，
+当前已实现工具、记忆、Skill、规划、RAG、上下文与 Observability 系统，连通 Plan/Build/Verify/Fix 基础 Runtime，
 可以追踪独立验收的多步骤任务，并支持自动记忆边界、SQLite 跨进程恢复、离线评估及协作取消。
 接口使用 Python `Protocol` 描述；后续新增实现类，不实例化协议，也不返回虚构结果。
 
@@ -17,13 +17,14 @@ python3 -m full_agent --check-config
 `base_url`、`key`，不打印值、不联网。现有配置、miniloop 和 toolloop 保持原样。
 记忆 Embedding 使用本地 CPU 模型，不假设生成模型服务同时支持 Embedding。
 
-安装 full_agent/requirements.txt 后，可运行六个独立演示：
+安装 full_agent/requirements.txt 后，可运行七个独立演示：
 
 ```bash
 python3 -m full_agent.tool_system
 python3 -m full_agent.memory_system
 python3 -m full_agent.planning_system
 python3 -m full_agent.rag_system
+python3 -m full_agent.skill_system
 python3 -m full_agent.context_system
 python3 -m full_agent.observability
 python3 -m unittest full_agent.tests.test_evaluation_system
@@ -35,6 +36,8 @@ python3 -m unittest full_agent.tests.test_evaluation_system
 [Planning System 与 Harness 整体设计说明](planning_system/README.md)。真实生成模型通过 --live 显式开启。
 第四条使用临时资料和真实 FTS，不下载模型；--semantic 使用已缓存 BGE 与 Qdrant。详见
 [RAG System 整体设计说明](rag_system/README.md)。
+Skill 演示只解析本地 SKILL.md，展示技能摘要、规则选择、工具权限交集、输出校验和资源延迟加载，详见
+[Skill System 整体设计说明](skill_system/README.md)。
 共享模型编码已提取到 infrastructure/embedding.py，Memory 保留原导入路径及已有集合身份。
 
 ## 包的职责
@@ -45,6 +48,7 @@ python3 -m unittest full_agent.tests.test_evaluation_system
 | `memory_system` | 已实现：会话/工作记忆、版本化事实、语义召回与索引同步 | MemoryRecord / WorkingMemory / MemoryService |
 | `planning_system` | 已实现：结构化计划、依赖、重规划及独立验收 | TaskSpec / Plan / PlanStep / VerificationReport / PlanningService |
 | `rag_system` | 已实现：文档切分、版本化索引、混合检索和来源校验 | Evidence / IngestReport / RagService |
+| `skill_system` | 已实现：清单解析、版本注册、规则选择、工具收窄和输出校验 | SkillManifest / SkillRef / SkillBinding / SkillService |
 | `context_system` | 已实现：预算、整组选择、旧工具历史预览、请求组装和快照 | ContextItem / ContextBudget / ContextSnapshot / ContextService |
 | `llm` | 已实现：可选 Responses API 适配、原生输出和用量 | ResponsesModelClient / ModelResponse / ModelClient |
 | `runtime` | 已实现：四阶段循环、SQLite 检查点、租约、副作用恢复、取消与后台任务 | AgentState / Agent / RunControl / SQLiteCheckpointStore / BackgroundTaskService |
@@ -67,6 +71,8 @@ create_memory_service() 统一组装对象；调用方显式记录交互、保�
 向量命中必须回 SQLite 校验当前版本和有效状态，再由上下文系统筛选。
 规划系统负责计划和规则，Runtime 的 ModelStepExecutor 执行步骤，VerificationRegistry 独立验收。
 TaskSpec 固定原始要求；重新规划只复用仍有效的已验证结果，变化会沿依赖传播。
+Skill 系统从本地 `SKILL.md` 加载摘要，选中后将核心方法、受限工具和输出 schema 绑定到当前步骤。
+技能版本与内容 hash 写入 AgentState；示例按上下文预算选择，大资源通过显式接口延迟读取。
 其他系统随着实现增加再拆出 compression 等文件，不预建空文件。
 包根不批量重导出内部类型，使用明确的模块导入路径。
 
@@ -92,6 +98,7 @@ Runtime -> ToolService -> RAG 适配工具 -> RagService
 - 规划器提出步骤与完成条件，不直接执行工具。
 - RAG 返回证据，Runtime 决定是否继续检索或结束，不嵌套独立 Agent 循环。
 - 记忆负责保存与召回，上下文负责选择本轮使用的信息。
+- Skill 负责一类任务的方法、工具范围和输出契约；Runtime 决定当前步骤是否绑定，独立验收仍由 VerificationSystem 负责。
 - Runtime 持有执行限制；下层操作也需有超时，但不能自行无限重试。
 - 状态持久化与长期记忆是不同职责；SQLiteCheckpointStore 只保存可恢复执行状态、租约和取消请求。
 - 当前规划、重规划与步骤执行的每轮请求均由 RunControl 构建 ContextSnapshot；RAG 通过工具接入，额外 Memory/RAG 候选可由宿主 context_provider 提供。
@@ -146,13 +153,14 @@ created -> planning -> running -> verifying -> completed
 | 已完成 | RAG 系统 | 结构化切分、版本发布、FTS/向量混合召回和可追溯来源 |
 | 已完成 | 上下文压缩、恢复与评估 | 摘要来源取回、实际 usage 校准、小预算与固定任务回归 |
 | 已完成 | 可靠性基础 | 敏感工具批准、协作取消、后台 submit/status/cancel/resume |
+| 已完成 | Skill System | SKILL.md 解析、版本注册、规则选择、工具权限交集、输出契约和延迟资源 |
 
 事件日志、持久化检查点和跨进程恢复均已接入 Runtime。
-所有阶段继续使用单 Agent；Skill、多 Agent、模型训练和自动进化后续按需要接入。
+所有阶段继续使用单 Agent；多 Agent、模型训练和自动进化后续按需要接入。
 
 常规测试：`python3 -m unittest discover -s full_agent/tests -v`。
 准备本地模型后，使用 `RUN_LOCAL_EMBEDDING_TESTS=1 .venv/bin/python -m unittest discover -s full_agent/tests -v`
-运行全部 174 项测试，包含 4 项真实本地模型集成测试。
+运行全部 189 项测试，包含 4 项真实本地模型集成测试。
 
 贯穿场景：根据本地 Agent 资料、已有学习进度和每天一小时的限制，
 生成三天学习计划、引用来源，并记住用户明确的学习进度。
@@ -166,7 +174,8 @@ created -> planning -> running -> verifying -> completed
 | 记忆自动策略 | 已完成基础策略 | 步骤前按用户召回；验证后只处理调用方明确候选，不自动写入模型猜测 |
 | 上下文高级压缩 | 已完成基础增强 | 可插拔摘要、原文摘要与取回、usage 校准、一次性压缩/剔除边界 |
 | 评估与回归 | 已完成基础框架 | 固定成功/Fix/Replan/预算/恢复场景，状态、产物、延迟和 token 回归 |
-| Skill / 多 Agent / 训练 | 未新增独立包 | 按任务需要封装可复用流程，之后再考虑协作和训练；不作为当前单 Agent 基础运行的前提 |
+| Skill System | 已完成基础版本 | 本地 SKILL.md、版本、规则选择、工具权限、输出 schema、渐进加载和恢复固定版本 |
+| 多 Agent / 训练 | 未新增独立包 | 在 Skill 和单 Agent 稳定后，再考虑协作、训练和自动进化 |
 
 可靠性基础已包含 ToolApproval、cooperative cancel 和后台任务门面。
 后续生产化重点是独立沙箱、多进程评估基线、持久化 artifact store 和真实服务级端到端评估。
@@ -174,3 +183,4 @@ created -> planning -> running -> verifying -> completed
 Observability 事件设计与查询见 [Observability 整体设计说明](observability/README.md)。
 Runtime 恢复见 [Runtime 持久化、恢复与可靠性](runtime/README.md)；
 固定场景与基线比较见 [Evaluation System](evaluation_system/README.md)。
+Skill 清单、绑定和权限边界见 [Skill System 整体设计说明](skill_system/README.md)。

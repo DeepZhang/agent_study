@@ -75,6 +75,7 @@ class AgentState:
     fixes: set[str] = field(default_factory=set)
     feedbacks: dict[str, VerificationReport] = field(default_factory=dict)
     failure_counts: dict[str, int] = field(default_factory=dict)
+    skill_bindings: dict[str, dict[str, Any]] = field(default_factory=dict)
     in_flight_tool: dict[str, Any] | None = None
     cancel_requested: bool = False
     cancel_reason: str = ""

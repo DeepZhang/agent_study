@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | `miniloop/` | 使用 OpenAI SDK 的 Responses API 完成最小模型调用 | 可运行；每次输入独立请求，不维护对话历史。 |
 | `toolloop/` | 手写“模型请求工具 → 本地执行 → 回传结果 → 继续或结束”的循环 | 可运行；包含计算器工具、逐轮输入输出和最多 10 轮的执行限制。 |
-| `full_agent/` | 按独立 system 划分完整 Agent 的能力边界 | 已实现工具、记忆、规划、RAG、上下文、Runtime 恢复、评估和 Observability，并接通 Plan/Build/Verify/Fix 循环。 |
+| `full_agent/` | 按独立 system 划分完整 Agent 的能力边界 | 已实现工具、记忆、Skill、规划、RAG、上下文、Runtime 恢复、评估和 Observability，并接通 Plan/Build/Verify/Fix 循环。 |
 
 ```text
 agent_study/
@@ -21,6 +21,8 @@ agent_study/
 └── full_agent/
     ├── tool_system/         # 已实现：工具注册、校验、权限和执行
     ├── memory_system/       # 已实现：持久化、版本、遗忘与本地语义召回
+    ├── skill_system/        # 已实现：技能解析、选择、版本绑定和输出校验
+    ├── skills/              # SKILL.md 示例与延迟加载资源
     ├── planning_system/     # 已实现：计划、依赖、重规划与独立验收
     ├── rag_system/          # 已实现：结构化切分、混合检索、版本和来源校验
     ├── context_system/      # 已实现：上下文组装、预算、整组选择和快照
@@ -29,7 +31,7 @@ agent_study/
     ├── evaluation_system/   # 固定场景评估、资源指标与基线回归
     ├── observability/       # 事件、JSONL/内存存储和 run/span/call 查询
     ├── core/                # 公共数据类型
-    └── tests/               # 工具、记忆、规划与 Runtime 测试
+    └── tests/               # 各系统、Runtime 与端到端测试
 ```
 
 ## 环境与依赖
@@ -42,6 +44,7 @@ python3 -m pip install -r full_agent/llm/requirements.txt -r full_agent/requirem
 
 - `openai` 用于 `miniloop`、`toolloop` 及规划示例的显式 `--live` 模型请求。
 - `jsonschema` 由 `full_agent/requirements.txt` 声明，用于工具参数及计划结构校验。
+- `PyYAML` 由 `full_agent/requirements.txt` 声明，用于解析 `SKILL.md` front matter。
 - 下文的测试使用 Python 标准库 `unittest`，无需额外安装 pytest。
 
 ## 本地配置
@@ -153,6 +156,15 @@ python3 -m full_agent.memory_system
 支持 Markdown、TXT 和文字 PDF，提供结构化切分、版本发布、中文关键词/向量混合检索、来源位置和两个只读工具。
 [RAG System 整体设计说明](full_agent/rag_system/README.md) 说明切分预算、索引重试、核心类和阅读顺序。
 
+### 6. Skill System
+
+```bash
+.venv/bin/python -m full_agent.skill_system
+```
+
+离线演示加载 `SKILL.md`、根据任务选择技能、生成受控绑定、校验输出 schema，并按需读取技能资源。
+设计说明见 [Skill System 整体设计说明](full_agent/skill_system/README.md)。
+
 ## 工具系统与测试
 
 `full_agent/tool_system` 已实现工具定义与注册、JSON Schema 参数校验、工具名及权限类别控制、统一执行结果、错误处理、输入输出大小限制、执行事件和 Responses 格式转换。
@@ -172,7 +184,7 @@ python3 -m unittest discover -s full_agent/tests -v
 测试可离线运行，仅使用临时目录、本地测试 HTTP 服务和模拟搜索响应。当前执行器同步执行，不自动重试、不并发，也不提供强制中断普通 Python 函数的能力；Shell 工具在自己的子进程中实现超时与进程组清理。
 
 记忆系统新增会话及任务隔离、消息幂等、版本更新、事务回滚、重启、逻辑遗忘和索引恢复测试。
-缺少 Qdrant 时跳过对应可选测试。准备真实本地模型后，启用全部 174 项测试（含 4 项真实模型集成测试）：
+缺少 Qdrant 时跳过对应可选测试。准备真实本地模型后，启用全部 189 项测试（含 4 项真实模型集成测试）：
 
 ```bash
 RUN_LOCAL_EMBEDDING_TESTS=1 .venv/bin/python -m unittest discover -s full_agent/tests -v
@@ -193,6 +205,8 @@ RUN_LOCAL_EMBEDDING_TESTS=1 .venv/bin/python -m unittest discover -s full_agent/
 - [Planning System 与 Harness 整体设计说明](full_agent/planning_system/README.md)：计划、依赖、独立验收、修复与重新规划。
 
 - [RAG System 整体设计说明](full_agent/rag_system/README.md)：文档切分、索引发布、混合检索、来源校验和工具接入。
+
+- [Skill System 整体设计说明](full_agent/skill_system/README.md)：SKILL.md 格式、渐进加载、版本绑定、工具权限和输出校验。
 
 - [Context System 整体设计说明](full_agent/context_system/README.md)：System/User/Tool/历史取舍、预算、阶段配额、压缩和请求快照。
 - [Observability 整体设计说明](full_agent/observability/README.md)：事件 ID 与 span 的区别、执行链关联、JSONL 存储和按 run/span/call 查询。

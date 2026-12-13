@@ -220,7 +220,7 @@ RUN_LOCAL_EMBEDDING_TESTS=1 .venv/bin/python -m unittest discover -s full_agent/
 ```
 
 本次新增 31 项 RAG 相关测试，其中 2 项使用真实本地 BGE/Qdrant；
-后续加入 Runtime 恢复、自动记忆、评估、压缩校准和可靠性增量后，当前全工程共 174 项。
+后续加入 Runtime 恢复、自动记忆、Skill、评估、压缩校准和可靠性增量后，当前全工程共 189 项。
 覆盖结构与长度预算、文字 PDF 来源、中文与标识符检索、版本发布、索引失败/重试/重启、查询缓存、
 用户与知识库隔离、旧向量过滤、删除、引用篡改以及现有 Responses 工具循环接入。
 未启用 RUN_LOCAL_EMBEDDING_TESTS 时跳过 4 项真实模型集成测试；这些测试不需要生成模型 API key。

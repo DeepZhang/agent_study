@@ -201,4 +201,4 @@ RUN_LOCAL_EMBEDDING_TESTS=1 .venv/bin/python -m unittest discover -s full_agent/
 上下文演示使用小预算展示旧记录压缩和无关记忆排除，不访问 API。
 新增测试覆盖必需信息、工具 Schema 成本、组完整性、原生 reasoning、压缩来源与原文摘要、
 配额借用、快照隔离、identity/role 边界、实际 usage 校准和溢出停止。
-加入 Runtime、自动记忆、评估和可靠性增量后，当前全工程共 174 项测试；其中 4 项真实本地 BGE 集成测试需显式启用并准备模型。
+加入 Runtime、自动记忆、Skill、评估和可靠性增量后，当前全工程共 189 项测试；其中 4 项真实本地 BGE 集成测试需显式启用并准备模型。
