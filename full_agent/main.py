@@ -15,7 +15,7 @@ def main() -> None:
         print("根目录配置检查通过（model、base_url、key），未发送 API 请求。")
         return
 
-    print("full_agent：工具、记忆、技能、规划、RAG、上下文、Runtime、评估与 Observability 已实现。")
+    print("full_agent：工具、记忆、技能、规划、RAG、上下文、Runtime、评估、Observability 与 Team 已实现。")
     print("工具系统离线演示：python3 -m full_agent.tool_system")
     print("记忆系统离线演示：python3 -m full_agent.memory_system")
     print("规划与四阶段闭环演示：python3 -m full_agent.planning_system")
@@ -23,6 +23,7 @@ def main() -> None:
     print("Skill 发现、绑定与校验演示：python3 -m full_agent.skill_system")
     print("上下文取舍演示：python3 -m full_agent.context_system")
     print("Observability 事件演示：python3 -m full_agent.observability")
+    print("多 Agent 路由与消息协作演示：python3 -m full_agent.team_system")
     print("固定场景评估测试：python3 -m unittest full_agent.tests.test_evaluation_system")
     print("\n模块状态：")
     for package, purpose in (
@@ -34,6 +35,7 @@ def main() -> None:
         ("skill_system", "已实现：清单解析、版本注册、规则选择、工具收窄与输出校验"),
         ("planning_system", "已实现：计划校验、依赖调度、重规划与独立验收"),
         ("runtime", "已实现：四阶段循环、SQLite 恢复、租约、副作用保护、取消与后台任务"),
+        ("team_system", "已实现：能力路由、SQLite 消息租约、DAG 并发、隔离 Worker 和依赖产物"),
         ("evaluation_system", "已实现：固定场景断言、资源指标与基线回归"),
         ("observability", "已实现：脱敏 JSONL/内存事件、run/span/call 查询与执行轨迹"),
     ):

@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | `miniloop/` | 使用 OpenAI SDK 的 Responses API 完成最小模型调用 | 可运行；每次输入独立请求，不维护对话历史。 |
 | `toolloop/` | 手写“模型请求工具 → 本地执行 → 回传结果 → 继续或结束”的循环 | 可运行；包含计算器工具、逐轮输入输出和最多 10 轮的执行限制。 |
-| `full_agent/` | 按独立 system 划分完整 Agent 的能力边界 | 已实现工具、记忆、Skill、规划、RAG、上下文、Runtime 恢复、评估和 Observability，并接通 Plan/Build/Verify/Fix 循环。 |
+| `full_agent/` | 按独立 system 划分完整 Agent 的能力边界 | 已实现工具、记忆、Skill、规划、RAG、上下文、Runtime 恢复、评估、Observability 与多 Agent 协同，并接通 Plan/Build/Verify/Fix 循环。 |
 
 ```text
 agent_study/
@@ -28,6 +28,7 @@ agent_study/
     ├── context_system/      # 已实现：上下文组装、预算、整组选择和快照
     ├── llm/                 # 可选 Responses API 适配
     ├── runtime/             # 四阶段循环、SQLite 恢复、租约、取消和后台任务
+    ├── team_system/         # 能力路由、持久消息、并行 Worker 与依赖产物
     ├── evaluation_system/   # 固定场景评估、资源指标与基线回归
     ├── observability/       # 事件、JSONL/内存存储和 run/span/call 查询
     ├── core/                # 公共数据类型
@@ -184,7 +185,7 @@ python3 -m unittest discover -s full_agent/tests -v
 测试可离线运行，仅使用临时目录、本地测试 HTTP 服务和模拟搜索响应。当前执行器同步执行，不自动重试、不并发，也不提供强制中断普通 Python 函数的能力；Shell 工具在自己的子进程中实现超时与进程组清理。
 
 记忆系统新增会话及任务隔离、消息幂等、版本更新、事务回滚、重启、逻辑遗忘和索引恢复测试。
-缺少 Qdrant 时跳过对应可选测试。准备真实本地模型后，启用全部 189 项测试（含 4 项真实模型集成测试）：
+缺少 Qdrant 时跳过对应可选测试。准备真实本地模型后，启用全部 215 项测试（含 4 项真实模型集成测试）：
 
 ```bash
 RUN_LOCAL_EMBEDDING_TESTS=1 .venv/bin/python -m unittest discover -s full_agent/tests -v
@@ -193,6 +194,15 @@ RUN_LOCAL_EMBEDDING_TESTS=1 .venv/bin/python -m unittest discover -s full_agent/
 规划与 Runtime 测试覆盖依赖、重规划、失效传播、修复、全局验收、预算、权限、SQLite 恢复、租约、非幂等副作用拒绝和协作取消。新增评估测试覆盖成功、Fix、Replan、预算耗尽与恢复基线；上下文测试覆盖摘要原文取回和实际 usage 校准。可选 OpenAI SDK 用例使用本地模拟 HTTP，不调用付费生成模型。
 
 ## 后续学习方向
+
+多 Agent 协同已增加 AgentRegistry、AgentRouter、SQLiteMessageBus 和 TeamCoordinator。
+入口提交固定任务 DAG，Router 按能力、权限和负载分配 Worker，消息队列原子领取并带租约。
+各 Worker 复用独立 Runtime 验收，仅交换依赖产物和摘要。离线演示使用脚本模型和真实计算器。
+
+```bash
+python3 -m full_agent.team_system
+.venv/bin/python -m unittest full_agent.tests.test_team_system -v
+```
 
 基础 Runtime 已支持按步骤执行、独立验收、修复、有限重规划、SQLite 检查点恢复、租约和协作取消。自动记忆只会按可信用户召回，并只处理调用方明确提交的长期候选；不会把每轮模型文本自动写成事实。
 
@@ -212,6 +222,7 @@ RUN_LOCAL_EMBEDDING_TESTS=1 .venv/bin/python -m unittest discover -s full_agent/
 - [Observability 整体设计说明](full_agent/observability/README.md)：事件 ID 与 span 的区别、执行链关联、JSONL 存储和按 run/span/call 查询。
 - [Runtime 持久化、恢复与可靠性](full_agent/runtime/README.md)：版本化状态、租约、副作用安全边界、取消与后台任务。
 - [Evaluation System](full_agent/evaluation_system/README.md)：固定场景、状态/资源断言和基线回归。
+- [Team System 整体设计说明](full_agent/team_system/README.md)：能力登记与路由、事务消息、Worker 隔离、产物、租约和恢复。
 
 上下文离线演示：`python3 -m full_agent.context_system`。
 剩余模块的作用与顺序见 [工程后续能力](full_agent/README.md#剩余模块与后续能力)。

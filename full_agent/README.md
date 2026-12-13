@@ -2,6 +2,7 @@
 
 当前已实现工具、记忆、Skill、规划、RAG、上下文与 Observability 系统，连通 Plan/Build/Verify/Fix 基础 Runtime，
 可以追踪独立验收的多步骤任务，并支持自动记忆边界、SQLite 跨进程恢复、离线评估及协作取消。
+Team System 进一步提供能力路由、SQLite 专用消息收件箱和有限并行的多 Worker 协作。
 接口使用 Python `Protocol` 描述；后续新增实现类，不实例化协议，也不返回虚构结果。
 
 ## 查看骨架
@@ -17,7 +18,7 @@ python3 -m full_agent --check-config
 `base_url`、`key`，不打印值、不联网。现有配置、miniloop 和 toolloop 保持原样。
 记忆 Embedding 使用本地 CPU 模型，不假设生成模型服务同时支持 Embedding。
 
-安装 full_agent/requirements.txt 后，可运行七个独立演示：
+安装 full_agent/requirements.txt 后，可运行八个独立演示：
 
 ```bash
 python3 -m full_agent.tool_system
@@ -27,6 +28,7 @@ python3 -m full_agent.rag_system
 python3 -m full_agent.skill_system
 python3 -m full_agent.context_system
 python3 -m full_agent.observability
+python3 -m full_agent.team_system
 python3 -m unittest full_agent.tests.test_evaluation_system
 ```
 
@@ -52,6 +54,7 @@ Skill 演示只解析本地 SKILL.md，展示技能摘要、规则选择、工�
 | `context_system` | 已实现：预算、整组选择、旧工具历史预览、请求组装和快照 | ContextItem / ContextBudget / ContextSnapshot / ContextService |
 | `llm` | 已实现：可选 Responses API 适配、原生输出和用量 | ResponsesModelClient / ModelResponse / ModelClient |
 | `runtime` | 已实现：四阶段循环、SQLite 检查点、租约、副作用恢复、取消与后台任务 | AgentState / Agent / RunControl / SQLiteCheckpointStore / BackgroundTaskService |
+| `team_system` | 已实现：静态能力路由、事务消息、DAG、并发 Worker、依赖产物与恢复 | AgentDescriptor / AgentTask / AgentRouter / SQLiteMessageBus / TeamCoordinator |
 | `evaluation_system` | 已实现：固定场景、状态/产物/资源断言和基线回归 | EvaluationCase / EvaluationRunner / EvaluationSuite / RegressionReport |
 | `observability` | 已实现：事件存储、轨迹关联、脱敏与查询 | AgentEvent / EventSink / EventQuery / JsonlEventStore |
 | `core` | 真正跨系统共用的 ID、来源引用和事件 | ExecutionContext / SourceRef |
@@ -154,13 +157,15 @@ created -> planning -> running -> verifying -> completed
 | 已完成 | 上下文压缩、恢复与评估 | 摘要来源取回、实际 usage 校准、小预算与固定任务回归 |
 | 已完成 | 可靠性基础 | 敏感工具批准、协作取消、后台 submit/status/cancel/resume |
 | 已完成 | Skill System | SKILL.md 解析、版本注册、规则选择、工具权限交集、输出契约和延迟资源 |
+| 已完成 | 多 Agent 基础协作 | 规则路由、原子占位、专用收件箱、租约、有限并行、独立 Runtime 与产物传递 |
 
 事件日志、持久化检查点和跨进程恢复均已接入 Runtime。
-所有阶段继续使用单 Agent；多 Agent、模型训练和自动进化后续按需要接入。
+每个 Worker 内部继续使用单 Agent 四阶段循环，TeamCoordinator 调度宿主提交的固定任务 DAG。
+自动生成团队计划、动态重规划、远程 Worker、模型训练和自动进化后续按需要接入。
 
 常规测试：`python3 -m unittest discover -s full_agent/tests -v`。
 准备本地模型后，使用 `RUN_LOCAL_EMBEDDING_TESTS=1 .venv/bin/python -m unittest discover -s full_agent/tests -v`
-运行全部 189 项测试，包含 4 项真实本地模型集成测试。
+运行全部 215 项测试，包含 4 项真实本地模型集成测试。
 
 贯穿场景：根据本地 Agent 资料、已有学习进度和每天一小时的限制，
 生成三天学习计划、引用来源，并记住用户明确的学习进度。
@@ -175,7 +180,8 @@ created -> planning -> running -> verifying -> completed
 | 上下文高级压缩 | 已完成基础增强 | 可插拔摘要、原文摘要与取回、usage 校准、一次性压缩/剔除边界 |
 | 评估与回归 | 已完成基础框架 | 固定成功/Fix/Replan/预算/恢复场景，状态、产物、延迟和 token 回归 |
 | Skill System | 已完成基础版本 | 本地 SKILL.md、版本、规则选择、工具权限、输出 schema、渐进加载和恢复固定版本 |
-| 多 Agent / 训练 | 未新增独立包 | 在 Skill 和单 Agent 稳定后，再考虑协作、训练和自动进化 |
+| 多 Agent 协作 | 已完成基础版本 | 固定 DAG、静态能力路由、SQLite 消息、Worker 隔离和产物传递 |
+| 分布式协作 / 训练 | 后续能力 | 远程 Worker、共享 TPM/RPM 限流、动态团队规划、训练与自动进化 |
 
 可靠性基础已包含 ToolApproval、cooperative cancel 和后台任务门面。
 后续生产化重点是独立沙箱、多进程评估基线、持久化 artifact store 和真实服务级端到端评估。
@@ -184,3 +190,4 @@ Observability 事件设计与查询见 [Observability 整体设计说明](observ
 Runtime 恢复见 [Runtime 持久化、恢复与可靠性](runtime/README.md)；
 固定场景与基线比较见 [Evaluation System](evaluation_system/README.md)。
 Skill 清单、绑定和权限边界见 [Skill System 整体设计说明](skill_system/README.md)。
+多 Worker 的路由、通信和恢复见 [Team System 整体设计说明](team_system/README.md)。
