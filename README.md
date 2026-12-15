@@ -28,6 +28,7 @@ agent_study/
     ├── context_system/      # 已实现：上下文组装、预算、整组选择和快照
     ├── llm/                 # 可选 Responses API 适配
     ├── runtime/             # 四阶段循环、SQLite 恢复、租约、取消和后台任务
+    ├── application/         # 统一单 Agent 入口：档案、知识库、学习计划与恢复
     ├── team_system/         # 能力路由、持久消息、并行 Worker 与依赖产物
     ├── evaluation_system/   # 固定场景评估、资源指标与基线回归
     ├── observability/       # 事件、JSONL/内存存储和 run/span/call 查询
@@ -68,6 +69,17 @@ python3 -m pip install -r full_agent/llm/requirements.txt -r full_agent/requirem
 ## 运行示例
 
 以下命令均在工程根目录执行。
+
+完整单 Agent 场景已接通各系统，建议从这里观察整体运行：
+
+```bash
+.venv/bin/python -m full_agent demo --trace
+```
+
+它使用明确标记的离线脚本模型，真实执行记忆召回、RAG、工具、上下文、Skill、规划和独立验收，
+生成三天学习计划。`demo --live --trace` 显式切换真实 Responses 模型；示例数据与正常任务隔离。
+自己的档案与资料通过 `profile`、`ingest` 准备，再运行 `run --live`，并支持 `status/cancel/resume`。
+架构、接口、阅读顺序和完整命令见 [Agent Application 整体设计说明](full_agent/application/README.md)。
 
 ### 1. 最小模型调用
 

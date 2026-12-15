@@ -54,12 +54,15 @@ class _ScopedTools:
 
 
 class ModelStepExecutor:
-    def __init__(self, model, tools, *, context_provider=None, skills: SkillService | None = None):
+    def __init__(self, model, tools, *, context_provider=None, skills: SkillService | None = None,
+                 result_context_adapter=None):
         self.model, self.tools = model, tools
         # 宿主可绑定当前用户的记忆/RAG 适配器；本模块不自动检索或变更身份。
         self.context_provider = context_provider
         self.memory_context_provider = None
         self.skills = skills
+        # 宿主可投影大型产物；原始 StepResult 仍用于持久化与独立验收。
+        self.result_context_adapter = result_context_adapter or asdict
 
     def set_memory_context_provider(self, provider) -> None:
         """独立槽位避免覆盖宿主已有的 RAG/其他上下文 provider。"""
@@ -165,9 +168,10 @@ class ModelStepExecutor:
             extras.extend(self.context_provider(context,task,step))
         history = [{"role": "user", "content": json.dumps({
             "task": asdict(task), "plan_revision": plan.revision, "step": asdict(step),
-            "verified_previous_results": {key: asdict(value) for key, value in results.items() if key in step.depends_on},
+            "verified_previous_results": {key: self.result_context_adapter(value)
+                                          for key, value in results.items() if key in step.depends_on},
             "phase": phase, "verification_failures": asdict(feedback) if feedback else None,
-            "previous_attempt": asdict(previous_attempt) if previous_attempt else None,
+            "previous_attempt": self.result_context_adapter(previous_attempt) if previous_attempt else None,
             "output_schema": RESULT_SCHEMA,
         }, ensure_ascii=False)}]
         instructions = (
@@ -201,7 +205,7 @@ class ModelStepExecutor:
                     raise InvalidModelOutput("重规划或等待用户必须提供原因")
                 if data["action"] == "verify" and not data["content"].strip():
                     raise InvalidModelOutput("待验收产物不能为空")
-                if skill is not None:
+                if skill is not None and data["action"] == "verify":
                     try:
                         skill.validate_output(data["content"], Draft202012Validator)
                     except ValueError as error:

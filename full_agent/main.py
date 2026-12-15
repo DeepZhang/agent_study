@@ -3,12 +3,17 @@
 import argparse
 
 from .config import load_config
+from .application.cli import add_commands, execute
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="模块化 Agent 学习工程，逐个实现独立能力系统。")
     parser.add_argument("--check-config", action="store_true", help="检查根目录配置，不联网")
+    add_commands(parser)
     args = parser.parse_args()
+
+    if args.command:
+        raise SystemExit(execute(args))
 
     if args.check_config:
         load_config()
@@ -16,6 +21,8 @@ def main() -> None:
         return
 
     print("full_agent：工具、记忆、技能、规划、RAG、上下文、Runtime、评估、Observability 与 Team 已实现。")
+    print("完整单 Agent 场景：python3 -m full_agent demo --trace")
+    print("真实模型学习计划：python3 -m full_agent run --live（先 profile 和 ingest）")
     print("工具系统离线演示：python3 -m full_agent.tool_system")
     print("记忆系统离线演示：python3 -m full_agent.memory_system")
     print("规划与四阶段闭环演示：python3 -m full_agent.planning_system")

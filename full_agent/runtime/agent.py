@@ -116,9 +116,13 @@ class Agent:
     def _replan(self, state, control, feedback, invalidated=()):
         control.charge("replan_count", "max_replans")
         self._transition(state, RunStatus.REPLANNING, control)
+        adapter = getattr(self.services.execution, "result_context_adapter", asdict)
+        latest = asdict(state.attempts[-1]) if state.attempts else None
+        if latest is not None:
+            latest["result"] = adapter(state.attempts[-1].result)
         feedback = {**deepcopy(feedback),
-                    "verified_results": {key: asdict(value) for key, value in state.results.items()},
-                    "latest_attempt": asdict(state.attempts[-1]) if state.attempts else None}
+                    "verified_results": {key: adapter(value) for key, value in state.results.items()},
+                    "latest_attempt": latest}
         revised = self.services.planning.revise_plan(
             state.task, state.plan, feedback, self.services.execution.capabilities(),
             self.services.verification.list_definitions(), invalidated_step_ids=invalidated, control=control)

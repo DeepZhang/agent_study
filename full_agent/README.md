@@ -3,6 +3,7 @@
 当前已实现工具、记忆、Skill、规划、RAG、上下文与 Observability 系统，连通 Plan/Build/Verify/Fix 基础 Runtime，
 可以追踪独立验收的多步骤任务，并支持自动记忆边界、SQLite 跨进程恢复、离线评估及协作取消。
 Team System 进一步提供能力路由、SQLite 专用消息收件箱和有限并行的多 Worker 协作。
+Application 进一步组装各 system，提供从学习档案、知识检索到独立验收的完整单 Agent 场景。
 接口使用 Python `Protocol` 描述；后续新增实现类，不实例化协议，也不返回虚构结果。
 
 ## 查看骨架
@@ -12,10 +13,12 @@ Team System 进一步提供能力路由、SQLite 专用消息收件箱和有限�
 ```bash
 python3 -m full_agent
 python3 -m full_agent --check-config
+python3 -m full_agent demo --trace
 ```
 
 第一条显示当前模块状态；第二条只校验根目录 `config.json` 的 `model`、
 `base_url`、`key`，不打印值、不联网。现有配置、miniloop 和 toolloop 保持原样。
+第三条需要安装 full_agent/requirements.txt，运行脚本模型与真实各系统的贯穿演示；`--live` 显式使用真实模型。
 记忆 Embedding 使用本地 CPU 模型，不假设生成模型服务同时支持 Embedding。
 
 安装 full_agent/requirements.txt 后，可运行八个独立演示：
@@ -54,6 +57,7 @@ Skill 演示只解析本地 SKILL.md，展示技能摘要、规则选择、工�
 | `context_system` | 已实现：预算、整组选择、旧工具历史预览、请求组装和快照 | ContextItem / ContextBudget / ContextSnapshot / ContextService |
 | `llm` | 已实现：可选 Responses API 适配、原生输出和用量 | ResponsesModelClient / ModelResponse / ModelClient |
 | `runtime` | 已实现：四阶段循环、SQLite 检查点、租约、副作用恢复、取消与后台任务 | AgentState / Agent / RunControl / SQLiteCheckpointStore / BackgroundTaskService |
+| `application` | 已实现：统一组装、学习档案、知识入库、完整任务和状态/取消/恢复入口 | create_application / AgentApplication / LearningProfile |
 | `team_system` | 已实现：静态能力路由、事务消息、DAG、并发 Worker、依赖产物与恢复 | AgentDescriptor / AgentTask / AgentRouter / SQLiteMessageBus / TeamCoordinator |
 | `evaluation_system` | 已实现：固定场景、状态/产物/资源断言和基线回归 | EvaluationCase / EvaluationRunner / EvaluationSuite / RegressionReport |
 | `observability` | 已实现：事件存储、轨迹关联、脱敏与查询 | AgentEvent / EventSink / EventQuery / JsonlEventStore |
@@ -165,7 +169,7 @@ created -> planning -> running -> verifying -> completed
 
 常规测试：`python3 -m unittest discover -s full_agent/tests -v`。
 准备本地模型后，使用 `RUN_LOCAL_EMBEDDING_TESTS=1 .venv/bin/python -m unittest discover -s full_agent/tests -v`
-运行全部 215 项测试，包含 4 项真实本地模型集成测试。
+运行全部 243 项测试，包含 5 项真实本地模型集成测试。
 
 贯穿场景：根据本地 Agent 资料、已有学习进度和每天一小时的限制，
 生成三天学习计划、引用来源，并记住用户明确的学习进度。
@@ -191,3 +195,4 @@ Runtime 恢复见 [Runtime 持久化、恢复与可靠性](runtime/README.md)；
 固定场景与基线比较见 [Evaluation System](evaluation_system/README.md)。
 Skill 清单、绑定和权限边界见 [Skill System 整体设计说明](skill_system/README.md)。
 多 Worker 的路由、通信和恢复见 [Team System 整体设计说明](team_system/README.md)。
+统一单 Agent 入口、场景契约和代码阅读顺序见 [Agent Application 整体设计说明](application/README.md)。
