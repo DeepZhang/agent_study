@@ -3,6 +3,7 @@
 from copy import copy
 from dataclasses import replace
 import json
+import logging
 from threading import Event, Thread
 
 from ..core.models import ExecutionContext
@@ -16,6 +17,8 @@ from ..tool_system.policy import ToolPolicy
 from ..tool_system.registry import ToolRegistry
 from .context import DEPENDENCY_TOOL, DependencyContext
 from .models import AgentTask, LeaseLost
+
+logger = logging.getLogger(__name__)
 
 
 class TeamEventSink:
@@ -133,6 +136,7 @@ class WorkerRunner:
         thread = Thread(target=heartbeat, daemon=True, name="team-message-lease")
         thread.start()
         checkpoints = None
+        worker_agent = None
         try:
             task = AgentTask.from_dict(json.loads(row["spec"]))
             remaining = min(team["deadline"], row["execution_deadline"]) - self.store.clock()
@@ -149,7 +153,8 @@ class WorkerRunner:
                 checkpoints = SQLiteCheckpointStore(self.checkpoint_path)
             scoped_store = DeliveryCheckpointStore(checkpoints, self.bus, delivery, lost)
             events = TeamEventSink(self.events, team_id, task.task_id, agent_id, delivery.message_id)
-            agent = self._configure(factory(), descriptor, task, dependency, scoped_store, events, remaining)
+            worker_agent = factory()
+            agent = self._configure(worker_agent, descriptor, task, dependency, scoped_store, events, remaining)
             context = ExecutionContext(team["user_id"], row["run_id"], row["run_id"])
             with self.store.transaction() as db:
                 self.bus._owned(db, delivery)
@@ -188,4 +193,11 @@ class WorkerRunner:
             thread.join()
             if checkpoints is not None:
                 checkpoints.close()
+            close_resources = getattr(worker_agent, "close_resources", None)
+            if callable(close_resources):
+                try:
+                    close_resources()
+                except Exception:
+                    # 清理失败不能重放已提交工具或产物；记录诊断供宿主修复。
+                    logger.exception("Worker 依赖资源关闭失败")
         return True

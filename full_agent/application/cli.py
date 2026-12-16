@@ -39,6 +39,16 @@ def add_commands(parser):
     for name in ("status", "cancel"):
         command = commands.add_parser(name, parents=[common], help="查看状态" if name == "status" else "请求协作取消")
         command.add_argument("run_id")
+    for name in ("team-demo", "team-run", "team-resume", "team-status", "team-cancel"):
+        command = commands.add_parser(name, parents=[common], help="多 Agent 学习计划：" + name)
+        if name in ("team-resume", "team-status", "team-cancel"):
+            command.add_argument("team_id")
+        else:
+            command.add_argument("--session-id")
+            command.add_argument("--question")
+            command.add_argument("--submit-only", action="store_true")
+        if name in ("team-demo", "team-run", "team-resume"):
+            command.add_argument("--trace", action="store_true")
 
 
 def _summary(state):
@@ -63,6 +73,8 @@ def execute(args):
     from .learning import DEFAULT_QUESTION, LearningProfile
 
     try:
+        if args.command.startswith("team-"):
+            return execute_team(args)
         if args.command in ("status", "cancel"):
             path = application_directory(args.data_dir, args.user_id, live=args.live) / "runtime.sqlite3"
             if not path.is_file():
@@ -128,3 +140,51 @@ def execute(args):
     except (OSError, RuntimeError) as error:
         print("操作未完成：", type(error).__name__, "；请检查数据路径、索引配置或服务状态。")
         return 2
+
+
+def execute_team(args):
+    from ..team_system.bus import SQLiteMessageBus
+    from ..team_system.store import SQLiteTeamStore
+    from .factory import application_directory
+    from .team import create_team_application, team_status
+    from .learning import DEFAULT_QUESTION
+
+    if args.command in ("team-status", "team-cancel"):
+        path = application_directory(args.data_dir, args.user_id, live=args.live) / "team/team.sqlite3"
+        if not path.is_file():
+            raise KeyError("没有团队任务数据库")
+        store = SQLiteTeamStore(path)
+        try:
+            snapshot = team_status(store, args.team_id, args.user_id)
+            if args.command == "team-cancel":
+                with store.transaction() as db:
+                    db.execute("UPDATE teams SET status='cancelled' WHERE team_id=? AND status='running'", (args.team_id,))
+                    db.execute("UPDATE tasks SET status='cancelled' WHERE team_id=? AND status='pending'", (args.team_id,))
+                SQLiteMessageBus(store).recover_expired()
+                snapshot = team_status(store, args.team_id, args.user_id)
+            print(json.dumps(snapshot, ensure_ascii=False, indent=2))
+            return 0
+        finally:
+            store.close()
+    data_dir = args.data_dir / "team-demo" if args.command == "team-demo" else args.data_dir
+    print("真实模型多 Agent 模式" if args.live else "离线脚本模型；真实多 Agent 路由、消息、工具、上下文与独立验收。")
+    with create_team_application(data_dir, user_id=args.user_id, live=args.live,
+                                 config_path=args.config, semantic=args.semantic) as app:
+        print("应用数据目录：", app.directory)
+        if args.command == "team-resume":
+            team_id = args.team_id
+            snapshot = app.resume(team_id)
+        else:
+            if args.command == "team-demo":
+                from .demo import seed_demo
+                seed_demo(app.host)
+            team_id = app.submit(args.question or DEFAULT_QUESTION, session_id=args.session_id)
+            print("团队已保存，team_id：", team_id, flush=True)
+            snapshot = app.status(team_id) if args.submit_only else app.resume(team_id)
+        if args.trace:
+            for event in app.host.events.query():
+                if event.run_id != team_id and event.payload.get("team_run_id") != team_id:
+                    continue
+                print("TRACE", event.payload.get("task_id", "coordinator"), event.name)
+        print(json.dumps(snapshot, ensure_ascii=False, indent=2))
+        return 0 if snapshot["status"] == "completed" or getattr(args, "submit_only", False) else 2

@@ -22,6 +22,7 @@ def main() -> None:
 
     print("full_agent：工具、记忆、技能、规划、RAG、上下文、Runtime、评估、Observability 与 Team 已实现。")
     print("完整单 Agent 场景：python3 -m full_agent demo --trace")
+    print("完整多 Agent 场景：python3 -m full_agent team-demo --trace")
     print("真实模型学习计划：python3 -m full_agent run --live（先 profile 和 ingest）")
     print("工具系统离线演示：python3 -m full_agent.tool_system")
     print("记忆系统离线演示：python3 -m full_agent.memory_system")

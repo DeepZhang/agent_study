@@ -29,6 +29,11 @@ flowchart TD
 贯穿示例有三个子任务。sum Worker 用计算器求 12+8，product Worker 求 7×6，二者并行。
 combine Worker 等待两者完成，读取两份真实产物，再用计算器求 20+42，验收得到 62。
 
+应用层已提供更完整的学习计划场景：`python3 -m full_agent team-demo --trace`。
+它将现有档案、RAG、Skill、上下文、规划、工具、独立验收与团队恢复接通：研究 Worker 先检索并验证证据，
+计划 Worker 再通过受限产物读取工具获取研究结果、读取用户记忆并生成三天计划。
+详见 [Agent Application：多 Agent 场景](../application/README.md#七多-agent-场景)。
+
 ## 二、实现思路与技术要点
 
 ### 1. 能力登记和路由
@@ -102,6 +107,8 @@ user_id 继承可信团队入口，session_id 与 run_id 使用该子任务固�
 同一用户可召回原有长期记忆，子任务过程记录彼此隔离。
 工厂负责创建独立模型、Memory、Context、Skill 等依赖；使用 Qdrant 本地模式时，
 应由宿主统一提供索引访问服务，避免多进程直接打开同一索引目录。
+Worker factory 可在返回的 Agent 上提供 `close_resources()`，Runner 在投递完成、失败或取消后于执行线程调用它。
+该回调应只关闭该次 factory 拥有的资源，不能关闭共享的事件后端或其他 Worker 的连接。
 
 DependencyContext 只提供直接依赖且已完成的产物。预览总正文由 dependency_chars 限制，
 各依赖平分预览额度，同时携带完整 artifact_id、内容 hash、总长度和分页工具名。
@@ -190,7 +197,8 @@ RUN_LOCAL_EMBEDDING_TESTS=1 .venv/bin/python -m unittest discover -s full_agent/
 新增 26 项测试覆盖真实并行、DAG 解锁、能力筛选与排序、跨连接原子领取、跨团队容量、
 消息幂等、旧租约拒绝、投递上限、Runtime 忙碌再排队、进程重开、成功检查点不重跑、
 非幂等副作用保守恢复、权限扩大拒绝、运行中取消、依赖隔离和 hash 校验。
-全工程 215 项测试包含 4 项真实本地 Embedding 集成测试，真实付费生成模型由 --live 显式运行。
+全工程 266 项测试包含 5 项真实本地 Embedding 集成测试，以及 23 项团队应用端到端测试。
+真实付费生成模型由 --live 显式运行。
 
 ## 六、当前边界
 

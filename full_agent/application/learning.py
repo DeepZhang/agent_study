@@ -173,7 +173,7 @@ def dependency_results(context):
     return [context.results[key] for key in visited if key in context.results]
 
 
-def validate_learning_plan(content, task, results, rag):
+def validate_learning_plan(content, task, results, rag, *, supplied_evidence=()):
     from ..llm.client import ModelResponse
     from ..planning_system.planner import json_response
     data = json_response(ModelResponse("completed", [], content))
@@ -189,6 +189,7 @@ def validate_learning_plan(content, task, results, rag):
     if not all(topics) or len(set(topics)) != 3 or set(topics) & completed:
         raise ValueError("三天主题须互不重复，且不能重复已学主题")
     evidence = evidence_from_results(results)
+    evidence.update({(item["chunk_id"], item["version_id"]): item for item in supplied_evidence})
     for day, topic in zip(data["days"], topics):
         if any(not activity["description"].strip() for activity in day["activities"]):
             raise ValueError("活动说明不能为空白")

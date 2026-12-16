@@ -81,6 +81,16 @@ python3 -m pip install -r full_agent/llm/requirements.txt -r full_agent/requirem
 自己的档案与资料通过 `profile`、`ingest` 准备，再运行 `run --live`，并支持 `status/cancel/resume`。
 架构、接口、阅读顺序和完整命令见 [Agent Application 整体设计说明](full_agent/application/README.md)。
 
+多 Agent 场景复用 Team System 的 Router、SQLite MessageBus 和独立 Worker Runtime，按“研究资料 → 计划生成”串联两个 Worker：
+
+```bash
+.venv/bin/python -m full_agent team-demo --trace
+```
+
+离线脚本模型下，检索、artifact 传递、依赖读取、计算器、上下文、Skill 和两层独立验收均实际执行。
+真实模型使用 `team-demo --live --trace`；自己的档案与知识库可通过 `profile`、`ingest` 准备，再使用 `team-run --live`。
+支持 `team-status`、`team-cancel` 与 `team-resume`。完整设计和当前向量检索边界见应用说明的“多 Agent 场景”。
+
 ### 1. 最小模型调用
 
 ```bash

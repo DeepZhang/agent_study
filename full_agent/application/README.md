@@ -186,3 +186,79 @@ with create_application(user_id="learner", live=True) as app:
 RUN_LOCAL_EMBEDDING_TESTS=1 .venv/bin/python -m unittest discover -s full_agent/tests -v
 .venv/bin/python -m compileall -q full_agent
 ```
+
+## 七、多 Agent 场景
+
+`application.team.create_team_application()` 在既有 Team System 上再提供应用门面，固定 DAG 为：
+
+```text
+Coordinator -> research Worker -> 已验证研究产物 -> planner Worker -> 最终计划
+       |              |                         |                  |
+       +-- Router / SQLite MessageBus ---------+------------------+
+```
+
+Research Worker 只获得只读知识库检索工具。它先由自己的 PlanningService 生成研究步骤，执行 RAG 工具，
+再由本 Worker 的 `create_research_verifier()` 确认证据确实来自成功工具结果且仍属于当前有效文档版本。
+通过后，Team MessageBus 保存不可变 artifact、hash 与 correlation 消息。
+Planner Worker 才被 Coordinator 解锁；它运行独立 PlanningService、MemoryContext、Skill 和 Runtime，
+使用受限 `read_team_artifact` 工具读取来源，并用 Calculator 核对每日分钟数。
+自己的 `create_team_plan_verifier()` 检查任务固定的档案版本、计算结果、计划 schema、每日时间以及原文引文。
+Worker 完整模型对话和检查点互相隔离，只通过已验收 artifact 分享数据。
+
+团队应用对外入口 `TeamApplication` 提供 `submit/run/status/cancel/resume/close`。
+`resume` 只恢复未完成的固定 DAG，保留 Router、MessageBus、Worker Runtime 的原 run_id、预算、团队截止时间和已完成结果。
+每次 Worker 投递在它自己的执行线程创建独立数据库、索引和模型客户端；`WorkerRunner` 在投递完成后调用 `Agent.close_resources`。
+真实配置在 Worker 创建模型前读取并校验；构造 Team app 和查看/取消已有任务不发送模型请求。
+父任务中的模型调用数和工具调用数在 Research 与 Planner Worker 间拆分，TeamPolicy 只允许同等或更小的总额度；
+团队绝对截止时间覆盖所有步骤，排队、恢复都不能重置该预算。
+
+示例命令：
+
+```bash
+.venv/bin/python -m full_agent team-demo --trace
+.venv/bin/python -m full_agent team-demo --live --trace
+```
+
+真实模型使用单独命令；首次真实模型或知识库不可用时，应先准备根目录配置、用户档案与资料：
+
+```bash
+.venv/bin/python -m full_agent profile --live --user-id learner --completed-topic 工具调用 --daily-minutes 60
+.venv/bin/python -m full_agent ingest --live --user-id learner ./notes/memory.md ./notes/planning.md ./notes/rag.md
+.venv/bin/python -m full_agent team-run --live --user-id learner --session-id team-study-001 --trace
+.venv/bin/python -m full_agent team-status <team_id> --live --user-id learner
+.venv/bin/python -m full_agent team-cancel <team_id> --live --user-id learner
+.venv/bin/python -m full_agent team-resume <team_id> --live --user-id learner --trace
+```
+
+多 Agent 应用默认把任务按“研究 → 计划”拆成固定 DAG；拆解逻辑暂由应用代码定义，Worker 内部步骤由模型规划。
+当前多 Worker 的本地 RAG 使用 SQLite 关键词召回；不开放 `--semantic`，避免独立 Worker 并发持有同一 Qdrant 本地目录。
+如需向量检索，应先实现宿主统一索引服务或单 Worker 串行索引调度。
+Team 完成返回的计划仍与单 Agent 使用相同程序验收契约。自动任务分解、动态团队重规划、Worker 远程发现和点对点对话仍未实现。
+
+多 Agent 实现详解：[`team.py`](team.py)、[`team_learning.py`](team_learning.py)、[`team_demo.py`](team_demo.py)、
+[`team_skills/learning_plan/SKILL.md`](team_skills/learning_plan/SKILL.md)；从 CLI 测试和 `tests/test_team_application.py` 跟踪每轮输入与输出。
+
+
+`team-demo` 的状态与恢复需要使用同一个示例数据根目录：
+
+```bash
+.venv/bin/python -m full_agent team-status <team_id> --data-dir full_agent/data/application/team-demo
+.venv/bin/python -m full_agent team-resume <team_id> --data-dir full_agent/data/application/team-demo --trace
+```
+
+`team-run` 与 `run` 共用正常档案和知识库；`demo/`、`team-demo/` 是两套明确隔离的示例数据。
+状态和取消命令只打开团队数据库，不创建模型或 RAG 连接。团队尚未成功时 `answer` 为 null，
+具体错误通过每个 task 的 status/reason 和独立 Runtime 检查点追踪。
+
+默认团队总模型调用预算 24 次、工具调用预算 24 次、时间 360 秒，调用额度均分给两个 Worker。
+可通过 Python 入口提供更严格的 `RunLimits`、`TeamPolicy`；两者取更小上限，若各 Worker 预留之和超过总预算则拒绝提交。
+当前团队 deadline 终止沿用 Team System 的 cancelled 状态；Worker 自身调用额度耗尽为 exhausted，均不会返回成功计划。
+研究产物限制 5500 字符，允许 3~12 条完整原文片段，保证下游可以用一次 6000 字符读取获得完整 JSON。
+更大研究集需要后续增加分页 JSON 组装，当前会明确验收失败并要求筛选较短的完整原文，不能截断冒充完整证据。
+
+验证新增 23 项团队应用测试，覆盖实际 Router 和消息相关性、独立上下文、依赖读取、修复、断点恢复、
+失败阻塞、档案与文档版本、预算、取消、线程内资源回收及真实模型客户端配置接线。生成模型在测试中使用替身，未请求付费生成 API。
+
+```bash
+.venv/bin/python -m unittest full_agent.tests.test_team_application -v
+```
